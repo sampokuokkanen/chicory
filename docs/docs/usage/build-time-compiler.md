@@ -33,6 +33,10 @@ WASM function size exceeds the Java method size limits and cannot be compiled to
 
 If this happens you can configure your build tool, to just issue warning messages, or to be silent.  Another way to silence the message is to configure the build too with an explicit list of functions that should be interpreted. Typically, you obtain the list of the functions by running the compiler once with `interpreterFallback` set to `WARN`
 
+### Splitting Huge Functions
+
+HotSpot never JIT-compiles a method over 8000 bytes of bytecode, so huge WASM functions that do compile still run in the JVM's bytecode interpreter. Function splitting moves parts of them into separate methods that the JIT can compile. It is disabled by default; enable it with the Maven `splitHugeFunctions` parameter (`<splitHugeFunctions>true</splitHugeFunctions>`) or the CLI `--split-huge-functions` option. See the [runtime compiler](runtime-compiler.md#splitting-huge-functions) for details.
+
 ## Using Maven
 
 Example configuration of the Maven plug-in:
@@ -192,6 +196,10 @@ chicory:compile
     name
       Required: true
       the base name to be used for the generated classes
+
+    splitHugeFunctions (Default: false)
+      Split huge functions into several methods, so that the JIT can compile
+      them
 
     targetClassFolder (Default:
     ${project.build.directory}/generated-resources/chicory-compiler)

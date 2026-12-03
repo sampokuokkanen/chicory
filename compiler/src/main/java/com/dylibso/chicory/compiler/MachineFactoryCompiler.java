@@ -117,6 +117,7 @@ public final class MachineFactoryCompiler {
          * {@link FunctionSplitting}.
          */
         public Builder withFunctionSplitting(FunctionSplitting functionSplitting) {
+            // the compiler builder checks for null and validates
             compilerBuilder.withFunctionSplitting(functionSplitting);
             return this;
         }

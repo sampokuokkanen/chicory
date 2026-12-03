@@ -75,6 +75,10 @@ public class TestModule {
     private static final boolean FORCE_FUNCTION_SPLITTING =
             Boolean.getBoolean("chicory.test.forceFunctionSplitting");
 
+    // tiny limits, so that small functions are split (also used by SplitFunctionTest)
+    static final FunctionSplitting FORCED_SPLITTING =
+            FunctionSplitting.enabled().withThreshold(10).withBudget(20).withMinChunk(2);
+
     public Instance instantiate(Store s) {
         ImportValues importValues = s.toImportValues();
         return Instance.builder(module)
@@ -88,11 +92,7 @@ public class TestModule {
             return MachineFactoryCompiler::compile;
         }
         return MachineFactoryCompiler.builder(module)
-                .withFunctionSplitting(
-                        FunctionSplitting.enabled()
-                                .withThreshold(10)
-                                .withBudget(20)
-                                .withMinChunk(2))
+                .withFunctionSplitting(FORCED_SPLITTING)
                 .compile();
     }
 }

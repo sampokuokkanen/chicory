@@ -3,6 +3,7 @@ package com.dylibso.chicory.testing;
 import static org.junit.jupiter.api.Assertions.assertArrayEquals;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 import com.dylibso.chicory.compiler.FunctionSplitting;
@@ -30,9 +31,7 @@ import org.objectweb.asm.Type;
 /** Splits small functions with tiny limits, and compares them with the interpreter. */
 public class SplitFunctionTest {
 
-    // tiny limits, so that small functions are split
-    private static final FunctionSplitting FORCED =
-            FunctionSplitting.enabled().withThreshold(10).withBudget(20).withMinChunk(2);
+    private static final FunctionSplitting FORCED = TestModule.FORCED_SPLITTING;
 
     private static String pad(int n) {
         var sb = new StringBuilder();
@@ -288,10 +287,38 @@ public class SplitFunctionTest {
         assertEquals("Thread interrupted", thrown.get().getMessage());
     }
 
+    // a function over the default threshold (2500 instructions)
+    private static String hugeFunction() {
+        var sb = new StringBuilder("(module (func (export \"huge\") (result i32) (local $x i32)\n");
+        for (int i = 0; i < 1500; i++) {
+            sb.append("  (local.set $x (i32.add (local.get $x) (i32.const 1)))\n");
+        }
+        return sb.append("  (local.get $x)))").toString();
+    }
+
     @Test
     public void splittingIsDisabledByDefault() {
+        var module = module(hugeFunction());
+        assertTrue(chunks(Compiler.builder(module).build().compile()).isEmpty());
+        // the same function is split with the default sizes once enabled
+        var chunks = chunks(compile(module, FunctionSplitting.enabled()));
+        assertTrue(chunks.containsKey(0), "not split with FunctionSplitting.enabled()");
+        assertEquals(1500, compiled(module, FunctionSplitting.enabled()).export("huge").apply()[0]);
+    }
+
+    @Test
+    public void invalidSplittingOptionsAreRejected() {
+        assertThrows(
+                IllegalStateException.class, () -> FunctionSplitting.disabled().withBudget(10));
+        assertThrows(
+                IllegalArgumentException.class, () -> FunctionSplitting.enabled().withMinChunk(0));
         var module = module(MODULE);
-        var result = Compiler.builder(module).build().compile();
-        assertTrue(chunks(result).isEmpty());
+        var tooSmallBudget = FunctionSplitting.enabled().withBudget(10).withMinChunk(20);
+        assertThrows(
+                IllegalArgumentException.class,
+                () -> Compiler.builder(module).withFunctionSplitting(tooSmallBudget));
+        assertEquals(
+                FunctionSplitting.enabled().withBudget(10),
+                FunctionSplitting.enabled().withBudget(10));
     }
 }

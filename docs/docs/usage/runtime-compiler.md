@@ -110,6 +110,30 @@ var instance = Instance.builder(module).
 
 Typically, you can obtain the list of the functions by running the compiler once with `InterpreterFallback.WARN`
 
+### Splitting Huge Functions
+
+HotSpot never JIT-compiles a method over 8000 bytes of bytecode (unless the JVM runs with `-XX:-DontCompileHugeMethods`). A huge WASM function, like a parser's main loop, compiles to such a method and then runs in the JVM's bytecode interpreter, which can be many times slower. Function splitting moves parts of these functions into separate methods that are small enough to be JIT-compiled. It is disabled by default:
+
+```java
+import com.dylibso.chicory.compiler.FunctionSplitting;
+import com.dylibso.chicory.compiler.MachineFactoryCompiler;
+import com.dylibso.chicory.runtime.Instance;
+import com.dylibso.chicory.wasm.Parser;
+import com.dylibso.chicory.wasm.WasmModule;
+import java.io.File;
+
+var module = Parser.parse(new File("your.wasm"));
+var instance = Instance.builder(module).
+        withMachineFactory(
+                MachineFactoryCompiler.builder(module)
+                .withFunctionSplitting(FunctionSplitting.enabled())
+                .compile()
+        ).
+        build();
+```
+
+`FunctionSplitting.enabled()` splits functions with more than 2500 compiler instructions (roughly one per WASM instruction). The size settings (`withThreshold`, `withBudget`, `withMinChunk`) are experimental and may change to count bytecode bytes.
+
 ### Caveats 
 
 Please note that compiling and executing Wasm modules at runtime requires:

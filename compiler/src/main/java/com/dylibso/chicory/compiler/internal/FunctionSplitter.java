@@ -210,7 +210,8 @@ final class FunctionSplitter {
             int start = 0;
             while (start < size) {
                 int end = depthAt[start] == 0 ? largestChunkEnd(start) : start;
-                if (end > start && end - start >= minChunk) {
+                // minChunk is positive, so this also rules out an empty chunk
+                if (end - start >= minChunk) {
                     chunks.add(chunk(start, end));
                     start = end;
                 } else {

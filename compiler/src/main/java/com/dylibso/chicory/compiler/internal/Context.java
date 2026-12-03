@@ -176,13 +176,22 @@ final class Context {
         return instanceSlot;
     }
 
+    // the long[] frame of a split function or chunk
     public int frameSlot() {
+        requireSplitFunction();
         return frameSlot;
     }
 
     // the chunk entry index, also used for the chunk's exit code
     public int entrySlot() {
+        requireSplitFunction();
         return frameSlot + 1;
+    }
+
+    private void requireSplitFunction() {
+        if (frameSlot < 0) {
+            throw new IllegalStateException("not a split function: " + getId());
+        }
     }
 
     public int tempSlot() {

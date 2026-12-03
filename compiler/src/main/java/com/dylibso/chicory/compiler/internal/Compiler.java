@@ -234,7 +234,8 @@ public final class Compiler {
 
         /** Split huge functions into JIT-sized methods; disabled by default. */
         public Builder withFunctionSplitting(FunctionSplitting functionSplitting) {
-            this.functionSplitting = requireNonNull(functionSplitting);
+            this.functionSplitting =
+                    requireNonNull(functionSplitting, "functionSplitting").validate();
             return this;
         }
 
@@ -670,7 +671,7 @@ public final class Compiler {
 
     private FunctionSplitter.SplitPlan planFunction(
             int funcId, FunctionType type, FunctionBody body) {
-        var analysis = analyzer.analyze(funcId);
+        var analysis = analyzer.analyze(funcId, functionSplitting.isEnabled());
         if (unsplitFunctions.contains(funcId)) {
             return new FunctionSplitter.SplitPlan(analysis, List.of());
         }

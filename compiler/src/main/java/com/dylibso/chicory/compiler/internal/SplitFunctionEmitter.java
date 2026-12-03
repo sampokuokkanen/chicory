@@ -29,12 +29,14 @@ import org.objectweb.asm.commons.InstructionAdapter;
  * <pre>
  * func_N(params..., Memory, Instance)
  *     frame = new long[locals + 1]          // shared locals, plus the return value
+ *     frame[l] = default(l)  for non-parameter locals whose default isn't 0 (null refs)
  *     ...instructions before chunk k...
  *   entry0_k: entry = 0                     // the chunk's leading labels
  *   call_k:
- *     frame[l] = l  for locals used by both the function and chunk k
+ *     frame[l] = l  for non-parameter locals used by both the function and chunk k
  *     exit = func_N$k(params..., memory, instance, frame, entry)
  *     l = frame[l]  for locals written by chunk k and used by the function
+ *     checkInterruption()  if one of chunk k's exits jumps backward
  *     switch (exit): EXIT_RETURN -> return frame[locals]; EXIT_FALL_THROUGH -> next;
  *                    exitCode(i) -> goto chunk k's exits[i]
  *   next:
@@ -53,7 +55,8 @@ import org.objectweb.asm.commons.InstructionAdapter;
  *     return exit
  * </pre>
  *
- * Locals that only chunks use live in the frame alone, so the function initializes them there.
+ * Parameters are passed to every chunk as arguments. Locals that only chunks use live in the frame
+ * alone, so the function initializes them there.
  */
 final class SplitFunctionEmitter {
 

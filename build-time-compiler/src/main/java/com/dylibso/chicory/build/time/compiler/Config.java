@@ -3,6 +3,7 @@ package com.dylibso.chicory.build.time.compiler;
 import com.dylibso.chicory.compiler.FunctionSplitting;
 import com.dylibso.chicory.compiler.InterpreterFallback;
 import java.nio.file.Path;
+import java.util.Objects;
 import java.util.Set;
 import java.util.StringJoiner;
 
@@ -178,7 +179,8 @@ public final class Config {
         }
 
         public Builder withFunctionSplitting(FunctionSplitting functionSplitting) {
-            this.functionSplitting = functionSplitting;
+            this.functionSplitting =
+                    Objects.requireNonNull(functionSplitting, "functionSplitting").validate();
             return this;
         }
 

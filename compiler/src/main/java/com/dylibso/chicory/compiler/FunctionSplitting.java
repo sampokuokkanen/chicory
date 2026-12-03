@@ -1,5 +1,7 @@
 package com.dylibso.chicory.compiler;
 
+import java.util.Objects;
+
 /**
  * Options for splitting huge WASM functions into several JVM methods.
  *
@@ -17,7 +19,9 @@ package com.dylibso.chicory.compiler;
  *         .compile();
  * </pre>
  *
- * Sizes are counted in the compiler's internal instructions, roughly one per WASM instruction.
+ * <p>The size settings ({@link #withThreshold}, {@link #withBudget}, {@link #withMinChunk}) are
+ * experimental: they count the compiler's internal instructions, roughly one per WASM instruction,
+ * and may change to count bytecode bytes.
  */
 public final class FunctionSplitting {
 
@@ -46,22 +50,48 @@ public final class FunctionSplitting {
         return ENABLED;
     }
 
-    /** Only functions with more instructions than this are split (default 2500). */
+    /**
+     * Only functions with more instructions than this are split (default 2500). Experimental.
+     */
     public FunctionSplitting withThreshold(int threshold) {
         requirePositive("threshold", threshold);
-        return new FunctionSplitting(enabled, threshold, budget, minChunk);
+        return tuned(threshold, budget, minChunk);
     }
 
-    /** The maximum number of instructions in a chunk (default 1500). */
+    /** The maximum number of instructions in a chunk (default 1500). Experimental. */
     public FunctionSplitting withBudget(int budget) {
         requirePositive("budget", budget);
-        return new FunctionSplitting(enabled, threshold, budget, minChunk);
+        return tuned(threshold, budget, minChunk);
     }
 
-    /** The minimum number of instructions worth moving into a chunk (default 100). */
+    /**
+     * The minimum number of instructions worth moving into a chunk (default 100). Experimental.
+     */
     public FunctionSplitting withMinChunk(int minChunk) {
         requirePositive("minChunk", minChunk);
-        return new FunctionSplitting(enabled, threshold, budget, minChunk);
+        return tuned(threshold, budget, minChunk);
+    }
+
+    private FunctionSplitting tuned(int threshold, int budget, int minChunk) {
+        if (!enabled) {
+            throw new IllegalStateException(
+                    "function splitting is disabled: start from FunctionSplitting.enabled()");
+        }
+        return new FunctionSplitting(true, threshold, budget, minChunk);
+    }
+
+    /**
+     * Checks that the settings can produce chunks (the minimum chunk fits in the budget). The
+     * compiler builders call this, so that the settings can be given in any order.
+     *
+     * @throws IllegalArgumentException if they can't
+     */
+    public FunctionSplitting validate() {
+        if (enabled && minChunk > budget) {
+            throw new IllegalArgumentException(
+                    "minChunk (" + minChunk + ") is larger than budget (" + budget + ")");
+        }
+        return this;
     }
 
     public boolean isEnabled() {
@@ -84,6 +114,26 @@ public final class FunctionSplitting {
         if (value <= 0) {
             throw new IllegalArgumentException(name + " must be positive: " + value);
         }
+    }
+
+    @Override
+    public boolean equals(Object o) {
+        if (this == o) {
+            return true;
+        }
+        if (!(o instanceof FunctionSplitting)) {
+            return false;
+        }
+        var other = (FunctionSplitting) o;
+        return enabled == other.enabled
+                && threshold == other.threshold
+                && budget == other.budget
+                && minChunk == other.minChunk;
+    }
+
+    @Override
+    public int hashCode() {
+        return Objects.hash(enabled, threshold, budget, minChunk);
     }
 
     @Override
