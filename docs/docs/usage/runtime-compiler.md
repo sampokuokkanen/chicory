@@ -132,7 +132,7 @@ var instance = Instance.builder(module).
         build();
 ```
 
-`FunctionSplitting.enabled()` splits functions with more than 2500 compiler instructions (roughly one per WASM instruction). The size settings (`withThreshold`, `withBudget`, `withMinChunk`) are experimental and may change to count bytecode bytes.
+`FunctionSplitting.enabled()` splits functions whose bytecode is over 8000 bytes, into chunks of up to about 4000 bytes. The size settings (`withThreshold`, `withBudget`, `withMinChunk`) count bytes of bytecode and are experimental.
 
 ### Caveats 
 

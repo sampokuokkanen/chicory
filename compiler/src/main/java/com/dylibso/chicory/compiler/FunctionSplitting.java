@@ -19,14 +19,13 @@ import java.util.Objects;
  *         .compile();
  * </pre>
  *
- * <p>The size settings ({@link #withThreshold}, {@link #withBudget}, {@link #withMinChunk}) are
- * experimental: they count the compiler's internal instructions, roughly one per WASM instruction,
- * and may change to count bytecode bytes.
+ * <p>Sizes are bytes of JVM bytecode. The size settings ({@link #withThreshold}, {@link
+ * #withBudget}, {@link #withMinChunk}) are experimental.
  */
 public final class FunctionSplitting {
 
     private static final FunctionSplitting DISABLED = new FunctionSplitting(false, 0, 0, 0);
-    private static final FunctionSplitting ENABLED = new FunctionSplitting(true, 2500, 1500, 100);
+    private static final FunctionSplitting ENABLED = new FunctionSplitting(true, 8000, 4000, 400);
 
     private final boolean enabled;
     private final int threshold;
@@ -51,21 +50,25 @@ public final class FunctionSplitting {
     }
 
     /**
-     * Only functions with more instructions than this are split (default 2500). Experimental.
+     * Only functions with more bytecode than this are split (default 8000, HotSpot's limit for
+     * JIT-compiling a method). Experimental.
      */
     public FunctionSplitting withThreshold(int threshold) {
         requirePositive("threshold", threshold);
         return tuned(threshold, budget, minChunk);
     }
 
-    /** The maximum number of instructions in a chunk (default 1500). Experimental. */
+    /**
+     * The maximum bytecode size of the instructions moved into a chunk (default 4000), leaving room
+     * for the chunk's own code that passes locals in and out. Experimental.
+     */
     public FunctionSplitting withBudget(int budget) {
         requirePositive("budget", budget);
         return tuned(threshold, budget, minChunk);
     }
 
     /**
-     * The minimum number of instructions worth moving into a chunk (default 100). Experimental.
+     * The minimum bytecode size worth moving into a chunk (default 400). Experimental.
      */
     public FunctionSplitting withMinChunk(int minChunk) {
         requirePositive("minChunk", minChunk);

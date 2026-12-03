@@ -88,6 +88,7 @@ import org.objectweb.asm.Label;
 import org.objectweb.asm.MethodTooLargeException;
 import org.objectweb.asm.Opcodes;
 import org.objectweb.asm.Type;
+import org.objectweb.asm.commons.CodeSizeEvaluator;
 import org.objectweb.asm.commons.InstructionAdapter;
 
 public final class Compiler {
@@ -501,7 +502,7 @@ public final class Compiler {
                         var plan =
                                 interpretedFunctions.contains(funcId)
                                         ? null
-                                        : planFunction(funcId, type, body);
+                                        : planFunction(internalClassName, funcId, type, body);
 
                         emitFunction(
                                 classWriter,
@@ -670,18 +671,51 @@ public final class Compiler {
     }
 
     private FunctionSplitter.SplitPlan planFunction(
-            int funcId, FunctionType type, FunctionBody body) {
+            String internalClassName, int funcId, FunctionType type, FunctionBody body) {
         var analysis = analyzer.analyze(funcId, functionSplitting.isEnabled());
         if (unsplitFunctions.contains(funcId)) {
             return new FunctionSplitter.SplitPlan(analysis, List.of());
         }
         var plan =
                 FunctionSplitter.plan(
-                        functionSplitting, funcId, type, body, analysis, moduleHasTailCalls);
+                        functionSplitting,
+                        funcId,
+                        type,
+                        body,
+                        analysis,
+                        moduleHasTailCalls,
+                        () -> instructionSizes(internalClassName, funcId, type, body, analysis));
         if (plan.isSplit()) {
             splitFunctions.add(funcId);
         }
         return plan;
+    }
+
+    // The bytecode size of each instruction when the function is compiled unsplit, measured by
+    // emitting it without a class writer. The first instruction's size includes the
+    // initialization of the locals. Sizes are the smallest ASM can emit, exact unless jumps need
+    // goto_w; chunks may come out a little larger, because they keep locals in other slots.
+    private int[] instructionSizes(
+            String internalClassName,
+            int funcId,
+            FunctionType type,
+            FunctionBody body,
+            WasmAnalyzer.AnalysisResult analysis) {
+        var ctx = newContext(internalClassName, funcId, type, body, analysis, false);
+        var instructions = analysis.instructions();
+        var sizeEvaluator = new CodeSizeEvaluator(null);
+        var asm = new InstructionAdapter(sizeEvaluator);
+        Map<Long, Label> labels = allocateLabels(instructions);
+        Set<Long> visitedTargets = new HashSet<>();
+        int[] sizes = new int[instructions.size()];
+        emitLocalInitialization(ctx, type, body, type.params().size(), asm);
+        int emitted = 0;
+        for (int pos = 0; pos < sizes.length; pos++) {
+            emitInstruction(ctx, instructions.get(pos), labels::get, visitedTargets, asm);
+            sizes[pos] = sizeEvaluator.getMinSize() - emitted;
+            emitted = sizeEvaluator.getMinSize();
+        }
+        return sizes;
     }
 
     private static RuntimeException handleMethodTooLarge(
@@ -1485,13 +1519,7 @@ public final class Compiler {
             localsCount = 1;
         }
 
-        // initialize local variables to their default values
-        localsCount += body.localTypes().size();
-        for (int i = type.params().size(); i < localsCount; i++) {
-            var localType = localType(type, body, i);
-            asm.visitLdcInsn(defaultValue(localType));
-            asm.store(ctx.localSlotIndex(i), asmType(localType));
-        }
+        emitLocalInitialization(ctx, type, body, localsCount, asm);
 
         if (plan.isSplit()) {
             new SplitFunctionEmitter(ctx, plan, asm).emitFunction();
@@ -1506,6 +1534,21 @@ public final class Compiler {
         // compile the function body
         for (CompilerInstruction ins : instructions) {
             emitInstruction(ctx, ins, labels::get, visitedTargets, asm);
+        }
+    }
+
+    // initialize local variables to their default values
+    private static void emitLocalInitialization(
+            Context ctx,
+            FunctionType type,
+            FunctionBody body,
+            int localsCount,
+            InstructionAdapter asm) {
+        int end = localsCount + body.localTypes().size();
+        for (int i = type.params().size(); i < end; i++) {
+            var localType = localType(type, body, i);
+            asm.visitLdcInsn(defaultValue(localType));
+            asm.store(ctx.localSlotIndex(i), asmType(localType));
         }
     }
 
