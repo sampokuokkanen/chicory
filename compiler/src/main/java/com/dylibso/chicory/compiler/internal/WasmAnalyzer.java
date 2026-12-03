@@ -41,11 +41,22 @@ final class WasmAnalyzer {
 
     static final class AnalysisResult {
         private final List<CompilerInstruction> instructions;
+        static final int UNKNOWN_DEPTH = -1;
+
         private final int maxTempSlots;
-        // wasm operand stack depth before the instruction at each position of
-        // instructions, -1 if unknown/unreachable (null if not splittable)
+
+        /*
+         * Operand stack depths, used by FunctionSplitter to find where a function can be cut:
+         *
+         * - depthAt[pos] is the wasm operand stack depth before instructions.get(pos), recorded
+         *   once per wasm instruction at the position of the first compiler instruction it emits
+         *   (wasm instructions that emit nothing don't change the depth, so the last record for a
+         *   position wins). It is UNKNOWN_DEPTH in unreachable code, and depthAt is null when the
+         *   function can't be split (it has try_table blocks).
+         * - labelDepth has the depth at each label of a reachable wasm instruction. Labels that are
+         *   only in unreachable code, and the synthetic labels of br_table unwinds, have no entry.
+         */
         private final int[] depthAt;
-        // wasm operand stack depth at each label, when known
         private final Map<Long, Integer> labelDepth;
 
         AnalysisResult(List<CompilerInstruction> instructions, int maxTempSlots) {
@@ -276,7 +287,9 @@ final class WasmAnalyzer {
         for (int idx = 0; idx < body.instructions().size(); idx++) {
             AnnotatedInstruction ins = body.instructions().get(idx);
 
-            depthAt.put(result.size(), exitBlockDepth < 0 ? stack.types().size() : -1);
+            depthAt.put(
+                    result.size(),
+                    exitBlockDepth < 0 ? stack.types().size() : AnalysisResult.UNKNOWN_DEPTH);
 
             if (labels.contains(idx)) {
                 result.add(new CompilerInstruction(CompilerOpCode.LABEL, idx));
@@ -786,7 +799,7 @@ final class WasmAnalyzer {
         int[] depths = null;
         if (tryCatchBlockInstructions.isEmpty()) {
             depths = new int[result.size() + 1];
-            Arrays.fill(depths, -1);
+            Arrays.fill(depths, AnalysisResult.UNKNOWN_DEPTH);
             for (var e : depthAt.entrySet()) {
                 depths[e.getKey()] = e.getValue();
             }

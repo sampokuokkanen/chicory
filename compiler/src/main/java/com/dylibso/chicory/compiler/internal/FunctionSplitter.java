@@ -8,19 +8,26 @@ import com.dylibso.chicory.wasm.types.ValType;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.HashMap;
-import java.util.LinkedHashMap;
+import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.TreeSet;
 
 /**
- * Plans how to outline ranges of a huge function's instructions into separate JVM methods, so
- * that HotSpot (which refuses to JIT methods over 8000 bytes of bytecode by default) can compile
- * them.
+ * Plans how to outline ranges of a huge function's instructions into separate JVM methods
+ * ("chunks"), so that HotSpot, which by default never JIT-compiles a method over 8000 bytes of
+ * bytecode, can compile them. {@link SplitFunctionEmitter} generates the code.
  *
- * <p>A chunk is a range [start, end) of the flat instruction list such that the wasm operand stack
- * is empty at both ends, no jump enters it except at its leading labels, and every jump leaving it
- * targets a label with an empty operand stack. Locals are passed through a long[] frame.
+ * <p>A chunk is a range [start, end) of the function's compiler instructions where:
+ *
+ * <ul>
+ *   <li>the wasm operand stack is empty at start and at end,
+ *   <li>jumps from outside only target labels with an empty operand stack (the chunk's entries),
+ *   <li>jumps to outside only target labels with an empty operand stack (the chunk's exits),
+ *   <li>there are no tail calls or exception handling instructions.
+ * </ul>
+ *
+ * Chunks are chosen greedily from the start of the function, each as large as the budget allows.
  */
 final class FunctionSplitter {
 
@@ -41,241 +48,287 @@ final class FunctionSplitter {
         return Boolean.getBoolean("chicory.split.debug");
     }
 
+    /** The analysis of a function and the chunks to outline from it (none if not split). */
+    static final class SplitPlan {
+        final WasmAnalyzer.AnalysisResult analysis;
+        final List<Chunk> chunks;
+
+        SplitPlan(WasmAnalyzer.AnalysisResult analysis, List<Chunk> chunks) {
+            this.analysis = analysis;
+            this.chunks = chunks;
+        }
+
+        boolean isSplit() {
+            return !chunks.isEmpty();
+        }
+    }
+
+    /** A range of instructions outlined into its own method. */
     static final class Chunk {
         final int start;
         final int end;
-        // locals the chunk reads or writes, and those it writes
-        final TreeSet<Integer> used;
-        final TreeSet<Integer> written;
-        // external jump targets; exit code i + 1 jumps to exits.get(i)
-        final List<Long> exits;
-        // labels after the leading ones that are jumped to from outside;
-        // entry i + 1 starts at entries.get(i), entry 0 at start
+        // the labels at [start, firstNonLabel) are where the chunk is normally entered
+        final int firstNonLabel;
+        // labels after the leading ones that are jumped to from outside the chunk
         final List<Long> entries;
+        // labels outside the chunk that it jumps to
+        final List<Long> exits;
+        // wasm locals the chunk reads or writes, and those it writes
+        final TreeSet<Integer> usedLocals;
+        final TreeSet<Integer> writtenLocals;
         final boolean hasReturn;
 
         Chunk(
                 int start,
                 int end,
-                TreeSet<Integer> used,
-                TreeSet<Integer> written,
-                List<Long> exits,
+                int firstNonLabel,
                 List<Long> entries,
+                List<Long> exits,
+                TreeSet<Integer> usedLocals,
+                TreeSet<Integer> writtenLocals,
                 boolean hasReturn) {
-            this.entries = entries;
             this.start = start;
             this.end = end;
-            this.used = used;
-            this.written = written;
+            this.firstNonLabel = firstNonLabel;
+            this.entries = entries;
             this.exits = exits;
+            this.usedLocals = usedLocals;
+            this.writtenLocals = writtenLocals;
             this.hasReturn = hasReturn;
         }
     }
 
     private FunctionSplitter() {}
 
-    static List<Chunk> plan(
+    static SplitPlan plan(
             int funcId,
             FunctionType type,
             FunctionBody body,
             WasmAnalyzer.AnalysisResult analysis,
             boolean moduleHasTailCalls) {
-        var ins = analysis.instructions();
-        int n = ins.size();
-        int[] depthAt = analysis.depthAt();
-        if (n <= threshold() || depthAt == null || moduleHasTailCalls) {
-            return List.of();
+        List<Chunk> chunks = List.of();
+        if (canSplit(type, body, analysis, moduleHasTailCalls)) {
+            chunks = new Planner(analysis, budget(), minChunk()).chunks();
         }
+        if (debug() && !chunks.isEmpty()) {
+            int size = analysis.instructions().size();
+            int outlined = chunks.stream().mapToInt(c -> c.end - c.start).sum();
+            int entries = chunks.stream().mapToInt(c -> c.entries.size()).sum();
+            System.err.printf(
+                    "chicory split func_%d: %d instructions, %d chunks (%d interior entries),"
+                            + " %d left in the function%n",
+                    funcId, size, chunks.size(), entries, size - outlined);
+        }
+        return new SplitPlan(analysis, chunks);
+    }
+
+    private static boolean canSplit(
+            FunctionType type,
+            FunctionBody body,
+            WasmAnalyzer.AnalysisResult analysis,
+            boolean moduleHasTailCalls) {
+        if (analysis.instructions().size() <= threshold()
+                || analysis.depthAt() == null
+                || moduleHasTailCalls) {
+            return false;
+        }
+        // the return value is passed back through the long[] frame
         if (type.returns().size() > 1 || hasTooManyParameters(type)) {
-            return List.of();
+            return false;
         }
         // chunk methods add long[] frame and int entry to the parameters
         // (Memory and Instance are already there): stay within the JVM's 255 slots
         int paramSlots = type.params().stream().mapToInt(CompilerUtil::slotCount).sum();
         if (paramSlots + 4 > 255) {
-            return List.of();
+            return false;
         }
-        for (var t : type.params()) {
-            if (!fitsLong(t)) {
-                return List.of();
-            }
-        }
-        for (var t : body.localTypes()) {
-            if (!fitsLong(t)) {
-                return List.of();
-            }
-        }
-
-        Map<Long, Integer> labelPos = new HashMap<>();
-        for (int i = 0; i < n; i++) {
-            if (ins.get(i).opcode() == CompilerOpCode.LABEL) {
-                labelPos.put(ins.get(i).operand(0), i);
-            }
-        }
-        // min/max jump source per label position
-        int[] minSrc = new int[n];
-        int[] maxSrc = new int[n];
-        Arrays.fill(minSrc, Integer.MAX_VALUE);
-        Arrays.fill(maxSrc, -1);
-        for (int i = 0; i < n; i++) {
-            for (long t : ins.get(i).labelTargets()) {
-                Integer q = labelPos.get(t);
-                if (q == null) {
-                    return List.of();
-                }
-                minSrc[q] = Math.min(minSrc[q], i);
-                maxSrc[q] = Math.max(maxSrc[q], i);
-            }
-        }
-        Map<Long, Integer> labelDepth = analysis.labelDepth();
-
-        int budget = budget();
-        List<Chunk> chunks = new ArrayList<>();
-        int s = 0;
-        while (s < n) {
-            if (depthAt[s] != 0) {
-                s++;
-                continue;
-            }
-            int best = bestEnd(ins, s, n, budget, depthAt, labelPos, labelDepth, minSrc, maxSrc);
-            if (best - s >= minChunk()) {
-                chunks.add(makeChunk(ins, s, best, labelPos, minSrc, maxSrc));
-                s = best;
-            } else {
-                s++;
-            }
-        }
-        if (debug()) {
-            int outlined = chunks.stream().mapToInt(c -> c.end - c.start).sum();
-            int entries = chunks.stream().mapToInt(c -> c.entries.size()).sum();
-            System.err.printf(
-                    "chicory split func_%d: %d instrs, %d chunks (%d extra entries), %d left"
-                            + " in parent%n",
-                    funcId, n, chunks.size(), entries, n - outlined);
-        }
-        return chunks;
+        // locals are shared through the long[] frame
+        return type.params().stream().allMatch(FunctionSplitter::fitsInLong)
+                && body.localTypes().stream().allMatch(FunctionSplitter::fitsInLong);
     }
 
-    private static boolean fitsLong(ValType t) {
-        return t.opcode() != ValType.ID.V128;
+    private static boolean fitsInLong(ValType type) {
+        return type.opcode() != ValType.ID.V128;
     }
 
-    private static boolean forbidden(CompilerOpCode op) {
-        switch (op) {
+    private static boolean canBeInChunk(CompilerOpCode opcode) {
+        switch (opcode) {
             case RETURN_CALL:
             case RETURN_CALL_INDIRECT:
             case RETURN_CALL_REF:
             case TRY_CATCH_BLOCK:
             case TRY_SAVE_STACK:
-                return true;
-            default:
                 return false;
+            default:
+                return true;
         }
     }
 
-    // Scan forward from s and return the largest valid end <= s + BUDGET (or s if none).
-    private static int bestEnd(
-            List<CompilerInstruction> ins,
-            int s,
-            int n,
-            int budget,
-            int[] depthAt,
-            Map<Long, Integer> labelPos,
-            Map<Long, Integer> labelDepth,
-            int[] minSrc,
-            int[] maxSrc) {
-        // keep the final instruction (the implicit RETURN) in the parent, so that
-        // the parent never falls off the end of its code after a chunk call
-        int limit = Math.min(n - 1, s + budget);
-        int lead = s;
-        while (lead < n && ins.get(lead).opcode() == CompilerOpCode.LABEL) {
-            lead++;
-        }
-        int best = s;
-        // e must exceed every internal label's last jump source
-        int needEndAfter = -1;
-        // e must exceed every forward jump target that can't be an exit
-        int needEndAfterTarget = -1;
-        for (int i = s; i < limit; i++) {
-            var in = ins.get(i);
-            if (forbidden(in.opcode())) {
-                return best;
+    private static final class Planner {
+        private final List<CompilerInstruction> instructions;
+        private final int size;
+        private final int[] depthAt;
+        private final Map<Long, Integer> labelDepth;
+        private final int budget;
+        private final int minChunk;
+        // position of each label
+        private final Map<Long, Integer> labelPosition = new HashMap<>();
+        // positions of the first and last jump to the label at each position
+        private final int[] firstJumpFrom;
+        private final int[] lastJumpFrom;
+        private boolean jumpsToMissingLabel;
+
+        Planner(WasmAnalyzer.AnalysisResult analysis, int budget, int minChunk) {
+            this.instructions = analysis.instructions();
+            this.size = instructions.size();
+            this.depthAt = analysis.depthAt();
+            this.labelDepth = analysis.labelDepth();
+            this.budget = budget;
+            this.minChunk = minChunk;
+
+            for (int pos = 0; pos < size; pos++) {
+                if (isLabel(pos)) {
+                    labelPosition.put(instructions.get(pos).operand(0), pos);
+                }
             }
-            if (in.opcode() == CompilerOpCode.LABEL && i >= lead) {
-                Integer d = labelDepth.get(in.operand(0));
-                if (d == null || d != 0) {
-                    // can't be an entry point: only jumps from inside allowed
-                    if (minSrc[i] < s) {
-                        return best;
+            firstJumpFrom = new int[size];
+            lastJumpFrom = new int[size];
+            Arrays.fill(firstJumpFrom, Integer.MAX_VALUE);
+            Arrays.fill(lastJumpFrom, -1);
+            for (int pos = 0; pos < size; pos++) {
+                for (long label : instructions.get(pos).labelTargets()) {
+                    Integer target = labelPosition.get(label);
+                    if (target == null) {
+                        jumpsToMissingLabel = true;
+                        continue;
                     }
-                    needEndAfter = Math.max(needEndAfter, maxSrc[i]);
+                    firstJumpFrom[target] = Math.min(firstJumpFrom[target], pos);
+                    lastJumpFrom[target] = Math.max(lastJumpFrom[target], pos);
                 }
-            }
-            for (long t : in.labelTargets()) {
-                int q = labelPos.get(t);
-                Integer d = labelDepth.get(t);
-                boolean exitOk = d != null && d == 0;
-                if (q < s && !exitOk) {
-                    return best;
-                }
-                if (q >= s && !exitOk) {
-                    needEndAfterTarget = Math.max(needEndAfterTarget, q);
-                }
-            }
-            int e = i + 1;
-            if (depthAt[e] == 0 && e > needEndAfter && e > needEndAfterTarget) {
-                best = e;
             }
         }
-        return best;
-    }
 
-    private static Chunk makeChunk(
-            List<CompilerInstruction> ins,
-            int s,
-            int e,
-            Map<Long, Integer> labelPos,
-            int[] minSrc,
-            int[] maxSrc) {
-        var entries = new ArrayList<Long>();
-        int lead = s;
-        while (lead < e && ins.get(lead).opcode() == CompilerOpCode.LABEL) {
-            lead++;
-        }
-        for (int i = lead; i < e; i++) {
-            if (ins.get(i).opcode() == CompilerOpCode.LABEL
-                    && (minSrc[i] < s || (maxSrc[i] >= e))) {
-                entries.add(ins.get(i).operand(0));
+        List<Chunk> chunks() {
+            if (jumpsToMissingLabel) {
+                return List.of();
             }
-        }
-        var used = new TreeSet<Integer>();
-        var written = new TreeSet<Integer>();
-        var exits = new LinkedHashMap<Long, Boolean>();
-        boolean hasReturn = false;
-        for (int i = s; i < e; i++) {
-            var in = ins.get(i);
-            switch (in.opcode()) {
-                case LOCAL_GET:
-                    used.add((int) in.operand(0));
-                    break;
-                case LOCAL_SET:
-                case LOCAL_TEE:
-                    used.add((int) in.operand(0));
-                    written.add((int) in.operand(0));
-                    break;
-                case RETURN:
-                    hasReturn = true;
-                    break;
-                default:
-                    break;
-            }
-            for (long t : in.labelTargets()) {
-                int q = labelPos.get(t);
-                if (q < s || q >= e) {
-                    exits.put(t, true);
+            List<Chunk> chunks = new ArrayList<>();
+            int start = 0;
+            while (start < size) {
+                int end = depthAt[start] == 0 ? largestChunkEnd(start) : start;
+                if (end > start && end - start >= minChunk) {
+                    chunks.add(chunk(start, end));
+                    start = end;
+                } else {
+                    start++;
                 }
             }
+            return chunks;
         }
-        return new Chunk(s, e, used, written, new ArrayList<>(exits.keySet()), entries, hasReturn);
+
+        private boolean isLabel(int pos) {
+            return instructions.get(pos).opcode() == CompilerOpCode.LABEL;
+        }
+
+        private int firstNonLabel(int start, int limit) {
+            int pos = start;
+            while (pos < limit && isLabel(pos)) {
+                pos++;
+            }
+            return pos;
+        }
+
+        // whether the label can be jumped to from outside a chunk, as an entry or an exit
+        private boolean hasEmptyStack(long label) {
+            Integer depth = labelDepth.get(label);
+            return depth != null && depth == 0;
+        }
+
+        /** The largest valid end of a chunk starting at start, or start if there is none. */
+        private int largestChunkEnd(int start) {
+            // keep the final instruction (the implicit RETURN) in the function, so that it
+            // never falls off the end of its code after a chunk call
+            int limit = Math.min(size - 1, start + budget);
+            int firstNonLabel = firstNonLabel(start, size);
+            int largestEnd = start;
+            // the end must be past every jump to a label that can't be an entry
+            int pastJumpsToInterior = -1;
+            // the end must be past every label jumped to that can't be an exit
+            int pastNonExitTargets = -1;
+            for (int pos = start; pos < limit; pos++) {
+                var ins = instructions.get(pos);
+                if (!canBeInChunk(ins.opcode())) {
+                    return largestEnd;
+                }
+                if (pos >= firstNonLabel && isLabel(pos) && !hasEmptyStack(ins.operand(0))) {
+                    if (firstJumpFrom[pos] < start) {
+                        // jumped to from before the chunk: the chunk must end before it
+                        return largestEnd;
+                    }
+                    pastJumpsToInterior = Math.max(pastJumpsToInterior, lastJumpFrom[pos]);
+                }
+                for (long label : ins.labelTargets()) {
+                    if (!hasEmptyStack(label)) {
+                        int target = labelPosition.get(label);
+                        if (target < start) {
+                            return largestEnd;
+                        }
+                        pastNonExitTargets = Math.max(pastNonExitTargets, target);
+                    }
+                }
+                int end = pos + 1;
+                if (depthAt[end] == 0 && end > pastJumpsToInterior && end > pastNonExitTargets) {
+                    largestEnd = end;
+                }
+            }
+            return largestEnd;
+        }
+
+        private Chunk chunk(int start, int end) {
+            int firstNonLabel = firstNonLabel(start, end);
+            var entries = new ArrayList<Long>();
+            for (int pos = firstNonLabel; pos < end; pos++) {
+                if (isLabel(pos) && (firstJumpFrom[pos] < start || lastJumpFrom[pos] >= end)) {
+                    entries.add(instructions.get(pos).operand(0));
+                }
+            }
+            var exits = new LinkedHashSet<Long>();
+            var usedLocals = new TreeSet<Integer>();
+            var writtenLocals = new TreeSet<Integer>();
+            boolean hasReturn = false;
+            for (int pos = start; pos < end; pos++) {
+                var ins = instructions.get(pos);
+                switch (ins.opcode()) {
+                    case LOCAL_GET:
+                        usedLocals.add((int) ins.operand(0));
+                        break;
+                    case LOCAL_SET:
+                    case LOCAL_TEE:
+                        usedLocals.add((int) ins.operand(0));
+                        writtenLocals.add((int) ins.operand(0));
+                        break;
+                    case RETURN:
+                        hasReturn = true;
+                        break;
+                    default:
+                        break;
+                }
+                for (long label : ins.labelTargets()) {
+                    int target = labelPosition.get(label);
+                    if (target < start || target >= end) {
+                        exits.add(label);
+                    }
+                }
+            }
+            return new Chunk(
+                    start,
+                    end,
+                    firstNonLabel,
+                    entries,
+                    new ArrayList<>(exits),
+                    usedLocals,
+                    writtenLocals,
+                    hasReturn);
+        }
     }
 }

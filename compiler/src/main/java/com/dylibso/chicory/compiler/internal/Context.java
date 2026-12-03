@@ -51,37 +51,8 @@ final class Context {
             boolean[] tailCallFunctions,
             boolean[] tailCallTypes,
             IntFunction<String> callIndirectClassResolver,
-            int maxTempSlots) {
-        this(
-                module,
-                internalClassName,
-                maxFunctionsPerClass,
-                globalTypes,
-                functionTypes,
-                funcId,
-                type,
-                body,
-                tailCallFunctions,
-                tailCallTypes,
-                callIndirectClassResolver,
-                maxTempSlots,
-                false);
-    }
-
-    public Context(
-            WasmModule module,
-            String internalClassName,
-            int maxFunctionsPerClass,
-            List<ValType> globalTypes,
-            List<FunctionType> functionTypes,
-            int funcId,
-            FunctionType type,
-            FunctionBody body,
-            boolean[] tailCallFunctions,
-            boolean[] tailCallTypes,
-            IntFunction<String> callIndirectClassResolver,
             int maxTempSlots,
-            boolean reserveFrameSlot) {
+            boolean splitFunction) {
         this.module = module;
         this.internalClassName = internalClassName;
         this.maxFunctionsPerClass = maxFunctionsPerClass;
@@ -114,9 +85,10 @@ final class Context {
         this.instanceSlot = slot;
         slot++;
 
-        // long[] frame shared with outlined chunks of a split function
-        // and the int entry point of a chunk
-        if (reserveFrameSlot) {
+        // a split function and its chunks share locals through a long[] frame and
+        // pass an int entry index (or exit code), see SplitFunctionEmitter; chunk methods
+        // receive both as parameters after the instance, so keep the same layout everywhere
+        if (splitFunction) {
             this.frameSlot = slot;
             slot += 2;
         } else {
@@ -208,6 +180,7 @@ final class Context {
         return frameSlot;
     }
 
+    // the chunk entry index, also used for the chunk's exit code
     public int entrySlot() {
         return frameSlot + 1;
     }
