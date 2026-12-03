@@ -438,6 +438,22 @@
             <chicory.compiler.printUseOfInterpretedFunctions>true</chicory.compiler.printUseOfInterpretedFunctions>
           </systemPropertyVariables>
         </configuration>
+        <executions>
+          <!-- run the tests again with tiny function splitting limits, so that nearly every
+               function goes through the split function code generation -->
+          <execution>
+            <id>forced-function-splitting</id>
+            <goals>
+              <goal>test</goal>
+            </goals>
+            <configuration>
+              <systemPropertyVariables>
+                <chicory.test.forceFunctionSplitting>true</chicory.test.forceFunctionSplitting>
+              </systemPropertyVariables>
+              <reportsDirectory>${project.build.directory}/surefire-reports-forced-splitting</reportsDirectory>
+            </configuration>
+          </execution>
+        </executions>
       </plugin>
     </plugins>
   </build>

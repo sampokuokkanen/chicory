@@ -245,12 +245,12 @@ public class SplitFunctionTest {
         var module = module(sb.toString());
         // the single huge chunk exceeds the JVM method limit: compiled unsplit instead,
         // not interpreted (the FAIL fallback would throw)
-        var result = compile(module, FORCED.withBudget(40000));
+        var result = compile(module, FORCED.withBudget(100000));
         assertTrue(result.interpretedFunctions().isEmpty());
         assertTrue(chunks(result).isEmpty());
         assertEquals(
                 1234567890123L + 15999,
-                compiled(module, FORCED.withBudget(40000)).export("f").apply()[0]);
+                compiled(module, FORCED.withBudget(100000)).export("f").apply()[0]);
     }
 
     @Test
@@ -287,10 +287,10 @@ public class SplitFunctionTest {
         assertEquals("Thread interrupted", thrown.get().getMessage());
     }
 
-    // a function over the default threshold (2500 instructions)
+    // a function over the default threshold (8000 bytes of bytecode)
     private static String hugeFunction() {
         var sb = new StringBuilder("(module (func (export \"huge\") (result i32) (local $x i32)\n");
-        for (int i = 0; i < 1500; i++) {
+        for (int i = 0; i < 3000; i++) {
             sb.append("  (local.set $x (i32.add (local.get $x) (i32.const 1)))\n");
         }
         return sb.append("  (local.get $x)))").toString();
@@ -303,7 +303,7 @@ public class SplitFunctionTest {
         // the same function is split with the default sizes once enabled
         var chunks = chunks(compile(module, FunctionSplitting.enabled()));
         assertTrue(chunks.containsKey(0), "not split with FunctionSplitting.enabled()");
-        assertEquals(1500, compiled(module, FunctionSplitting.enabled()).export("huge").apply()[0]);
+        assertEquals(3000, compiled(module, FunctionSplitting.enabled()).export("huge").apply()[0]);
     }
 
     @Test

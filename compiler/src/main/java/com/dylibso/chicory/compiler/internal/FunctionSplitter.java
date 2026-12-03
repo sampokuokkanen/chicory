@@ -14,6 +14,7 @@ import java.util.List;
 import java.util.Map;
 import java.util.Set;
 import java.util.TreeSet;
+import java.util.function.Supplier;
 
 /**
  * Plans how to outline ranges of a huge function's instructions into separate JVM methods
@@ -30,6 +31,8 @@ import java.util.TreeSet;
  * </ul>
  *
  * Chunks are chosen greedily from the start of the function, each as large as the budget allows.
+ * Sizes are bytecode bytes, the maximum each instruction takes when the function is compiled
+ * unsplit.
  */
 final class FunctionSplitter {
 
@@ -97,21 +100,41 @@ final class FunctionSplitter {
             FunctionType type,
             FunctionBody body,
             WasmAnalyzer.AnalysisResult analysis,
-            boolean moduleHasTailCalls) {
-        List<Chunk> chunks = List.of();
-        if (canSplit(options, type, body, analysis, moduleHasTailCalls)) {
-            chunks = new Planner(analysis, options.budget(), options.minChunk()).chunks();
+            boolean moduleHasTailCalls,
+            Supplier<int[]> instructionSizes) {
+        if (!canSplit(options, type, body, analysis, moduleHasTailCalls)) {
+            return new SplitPlan(analysis, List.of());
         }
+        // measured only now: it costs another emission of the function
+        int[] offsets = offsets(instructionSizes.get());
+        int size = offsets[offsets.length - 1];
+        if (size <= options.threshold()) {
+            return new SplitPlan(analysis, List.of());
+        }
+        var chunks = new Planner(analysis, offsets, options.budget(), options.minChunk()).chunks();
         if (debug() && !chunks.isEmpty()) {
-            int size = analysis.instructions().size();
-            int outlined = chunks.stream().mapToInt(c -> c.end - c.start).sum();
+            int outlined = chunks.stream().mapToInt(c -> offsets[c.end] - offsets[c.start]).sum();
+            int largest =
+                    chunks.stream()
+                            .mapToInt(c -> offsets[c.end] - offsets[c.start])
+                            .max()
+                            .getAsInt();
             int entries = chunks.stream().mapToInt(c -> c.entries.size()).sum();
             System.err.printf(
-                    "chicory split func_%d: %d instructions, %d chunks (%d interior entries),"
-                            + " %d left in the function%n",
-                    funcId, size, chunks.size(), entries, size - outlined);
+                    "chicory split func_%d: %d bytes, %d chunks (largest %d bytes, %d interior"
+                            + " entries), %d bytes left in the function%n",
+                    funcId, size, chunks.size(), largest, entries, size - outlined);
         }
         return new SplitPlan(analysis, chunks);
+    }
+
+    // offsets[pos] is the size of the instructions before pos; the last one is the total size
+    private static int[] offsets(int[] sizes) {
+        int[] offsets = new int[sizes.length + 1];
+        for (int pos = 0; pos < sizes.length; pos++) {
+            offsets[pos + 1] = offsets[pos] + sizes[pos];
+        }
+        return offsets;
     }
 
     private static boolean canSplit(
@@ -120,10 +143,7 @@ final class FunctionSplitter {
             FunctionBody body,
             WasmAnalyzer.AnalysisResult analysis,
             boolean moduleHasTailCalls) {
-        if (!options.isEnabled()
-                || analysis.instructions().size() <= options.threshold()
-                || analysis.depthAt() == null
-                || moduleHasTailCalls) {
+        if (!options.isEnabled() || analysis.depthAt() == null || moduleHasTailCalls) {
             return false;
         }
         // the return value is passed back through the long[] frame
@@ -163,6 +183,8 @@ final class FunctionSplitter {
         private final int size;
         private final int[] depthAt;
         private final Map<Long, Integer> labelDepth;
+        // bytecode offset of each instruction, see offsets()
+        private final int[] offsets;
         private final int budget;
         private final int minChunk;
         // position of each label
@@ -172,11 +194,12 @@ final class FunctionSplitter {
         private final int[] lastJumpFrom;
         private boolean jumpsToMissingLabel;
 
-        Planner(WasmAnalyzer.AnalysisResult analysis, int budget, int minChunk) {
+        Planner(WasmAnalyzer.AnalysisResult analysis, int[] offsets, int budget, int minChunk) {
             this.instructions = analysis.instructions();
             this.size = instructions.size();
             this.depthAt = analysis.depthAt();
             this.labelDepth = analysis.labelDepth();
+            this.offsets = offsets;
             this.budget = budget;
             this.minChunk = minChunk;
 
@@ -210,8 +233,8 @@ final class FunctionSplitter {
             int start = 0;
             while (start < size) {
                 int end = depthAt[start] == 0 ? largestChunkEnd(start) : start;
-                // minChunk is positive, so this also rules out an empty chunk
-                if (end - start >= minChunk) {
+                // minChunk is positive, so this also rules out a chunk of only labels
+                if (offsets[end] - offsets[start] >= minChunk) {
                     chunks.add(chunk(start, end));
                     start = end;
                 } else {
@@ -243,7 +266,7 @@ final class FunctionSplitter {
         private int largestChunkEnd(int start) {
             // keep the final instruction (the implicit RETURN) in the function, so that it
             // never falls off the end of its code after a chunk call
-            int limit = Math.min(size - 1, start + budget);
+            int limit = lastWithin(start, size - 1, offsets[start] + budget);
             int firstNonLabel = firstNonLabel(start, size);
             int largestEnd = start;
             // the end must be past every jump to a label that can't be an entry
@@ -277,6 +300,21 @@ final class FunctionSplitter {
                 }
             }
             return largestEnd;
+        }
+
+        // the last position in [from, to] whose offset is at most maxOffset (offsets ascend)
+        private int lastWithin(int from, int to, int maxOffset) {
+            int low = from;
+            int high = to;
+            while (low < high) {
+                int mid = (low + high + 1) >>> 1;
+                if (offsets[mid] <= maxOffset) {
+                    low = mid;
+                } else {
+                    high = mid - 1;
+                }
+            }
+            return low;
         }
 
         private Chunk chunk(int start, int end) {

@@ -88,6 +88,7 @@ import org.objectweb.asm.Label;
 import org.objectweb.asm.MethodTooLargeException;
 import org.objectweb.asm.Opcodes;
 import org.objectweb.asm.Type;
+import org.objectweb.asm.commons.CodeSizeEvaluator;
 import org.objectweb.asm.commons.InstructionAdapter;
 
 public final class Compiler {
@@ -501,7 +502,7 @@ public final class Compiler {
                         var plan =
                                 interpretedFunctions.contains(funcId)
                                         ? null
-                                        : planFunction(funcId, type, body);
+                                        : planFunction(internalClassName, funcId, type, body);
 
                         emitFunction(
                                 classWriter,
@@ -670,18 +671,48 @@ public final class Compiler {
     }
 
     private FunctionSplitter.SplitPlan planFunction(
-            int funcId, FunctionType type, FunctionBody body) {
+            String internalClassName, int funcId, FunctionType type, FunctionBody body) {
         var analysis = analyzer.analyze(funcId, functionSplitting.isEnabled());
         if (unsplitFunctions.contains(funcId)) {
             return new FunctionSplitter.SplitPlan(analysis, List.of());
         }
         var plan =
                 FunctionSplitter.plan(
-                        functionSplitting, funcId, type, body, analysis, moduleHasTailCalls);
+                        functionSplitting,
+                        funcId,
+                        type,
+                        body,
+                        analysis,
+                        moduleHasTailCalls,
+                        () -> instructionSizes(internalClassName, funcId, type, body, analysis));
         if (plan.isSplit()) {
             splitFunctions.add(funcId);
         }
         return plan;
+    }
+
+    // The maximum bytecode size of each instruction when the function is compiled unsplit,
+    // measured by emitting it without a class writer.
+    private int[] instructionSizes(
+            String internalClassName,
+            int funcId,
+            FunctionType type,
+            FunctionBody body,
+            WasmAnalyzer.AnalysisResult analysis) {
+        var ctx = newContext(internalClassName, funcId, type, body, analysis, false);
+        var instructions = analysis.instructions();
+        var sizeEvaluator = new CodeSizeEvaluator(null);
+        var asm = new InstructionAdapter(sizeEvaluator);
+        Map<Long, Label> labels = allocateLabels(instructions);
+        Set<Long> visitedTargets = new HashSet<>();
+        int[] sizes = new int[instructions.size()];
+        int emitted = 0;
+        for (int pos = 0; pos < sizes.length; pos++) {
+            emitInstruction(ctx, instructions.get(pos), labels::get, visitedTargets, asm);
+            sizes[pos] = sizeEvaluator.getMaxSize() - emitted;
+            emitted = sizeEvaluator.getMaxSize();
+        }
+        return sizes;
     }
 
     private static RuntimeException handleMethodTooLarge(
