@@ -691,8 +691,10 @@ public final class Compiler {
         return plan;
     }
 
-    // The maximum bytecode size of each instruction when the function is compiled unsplit,
-    // measured by emitting it without a class writer.
+    // The bytecode size of each instruction when the function is compiled unsplit, measured by
+    // emitting it without a class writer. The first instruction's size includes the
+    // initialization of the locals. Sizes are the smallest ASM can emit, exact unless jumps need
+    // goto_w; chunks may come out a little larger, because they keep locals in other slots.
     private int[] instructionSizes(
             String internalClassName,
             int funcId,
@@ -706,11 +708,12 @@ public final class Compiler {
         Map<Long, Label> labels = allocateLabels(instructions);
         Set<Long> visitedTargets = new HashSet<>();
         int[] sizes = new int[instructions.size()];
+        emitLocalInitialization(ctx, type, body, type.params().size(), asm);
         int emitted = 0;
         for (int pos = 0; pos < sizes.length; pos++) {
             emitInstruction(ctx, instructions.get(pos), labels::get, visitedTargets, asm);
-            sizes[pos] = sizeEvaluator.getMaxSize() - emitted;
-            emitted = sizeEvaluator.getMaxSize();
+            sizes[pos] = sizeEvaluator.getMinSize() - emitted;
+            emitted = sizeEvaluator.getMinSize();
         }
         return sizes;
     }
@@ -1516,13 +1519,7 @@ public final class Compiler {
             localsCount = 1;
         }
 
-        // initialize local variables to their default values
-        localsCount += body.localTypes().size();
-        for (int i = type.params().size(); i < localsCount; i++) {
-            var localType = localType(type, body, i);
-            asm.visitLdcInsn(defaultValue(localType));
-            asm.store(ctx.localSlotIndex(i), asmType(localType));
-        }
+        emitLocalInitialization(ctx, type, body, localsCount, asm);
 
         if (plan.isSplit()) {
             new SplitFunctionEmitter(ctx, plan, asm).emitFunction();
@@ -1537,6 +1534,21 @@ public final class Compiler {
         // compile the function body
         for (CompilerInstruction ins : instructions) {
             emitInstruction(ctx, ins, labels::get, visitedTargets, asm);
+        }
+    }
+
+    // initialize local variables to their default values
+    private static void emitLocalInitialization(
+            Context ctx,
+            FunctionType type,
+            FunctionBody body,
+            int localsCount,
+            InstructionAdapter asm) {
+        int end = localsCount + body.localTypes().size();
+        for (int i = type.params().size(); i < end; i++) {
+            var localType = localType(type, body, i);
+            asm.visitLdcInsn(defaultValue(localType));
+            asm.store(ctx.localSlotIndex(i), asmType(localType));
         }
     }
 

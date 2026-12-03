@@ -439,8 +439,9 @@
           </systemPropertyVariables>
         </configuration>
         <executions>
-          <!-- run the tests again with tiny function splitting limits, so that nearly every
-               function goes through the split function code generation -->
+          <!-- run the spec tests again with tiny function splitting limits, so that they also
+               go through the split function code generation (functions that are too small or
+               can't be split are compiled as usual) -->
           <execution>
             <id>forced-function-splitting</id>
             <goals>
@@ -451,6 +452,9 @@
                 <chicory.test.forceFunctionSplitting>true</chicory.test.forceFunctionSplitting>
               </systemPropertyVariables>
               <reportsDirectory>${project.build.directory}/surefire-reports-forced-splitting</reportsDirectory>
+              <includes>
+                <include>com/dylibso/chicory/test/gen/**</include>
+              </includes>
             </configuration>
           </execution>
         </executions>

@@ -77,7 +77,7 @@ public class TestModule {
 
     // tiny limits, so that small functions are split (also used by SplitFunctionTest)
     static final FunctionSplitting FORCED_SPLITTING =
-            FunctionSplitting.enabled().withThreshold(10).withBudget(60).withMinChunk(4);
+            FunctionSplitting.enabled().withThreshold(10).withBudget(30).withMinChunk(4);
 
     public Instance instantiate(Store s) {
         ImportValues importValues = s.toImportValues();
