@@ -33,6 +33,7 @@ final class Context {
     private final List<Integer> slots;
     private final int memorySlot;
     private final int instanceSlot;
+    private final int frameSlot;
     private final int tempSlot;
     private final int trySaveBaseSlot;
     private final List<TagImport> tagImports;
@@ -51,6 +52,36 @@ final class Context {
             boolean[] tailCallTypes,
             IntFunction<String> callIndirectClassResolver,
             int maxTempSlots) {
+        this(
+                module,
+                internalClassName,
+                maxFunctionsPerClass,
+                globalTypes,
+                functionTypes,
+                funcId,
+                type,
+                body,
+                tailCallFunctions,
+                tailCallTypes,
+                callIndirectClassResolver,
+                maxTempSlots,
+                false);
+    }
+
+    public Context(
+            WasmModule module,
+            String internalClassName,
+            int maxFunctionsPerClass,
+            List<ValType> globalTypes,
+            List<FunctionType> functionTypes,
+            int funcId,
+            FunctionType type,
+            FunctionBody body,
+            boolean[] tailCallFunctions,
+            boolean[] tailCallTypes,
+            IntFunction<String> callIndirectClassResolver,
+            int maxTempSlots,
+            boolean reserveFrameSlot) {
         this.module = module;
         this.internalClassName = internalClassName;
         this.maxFunctionsPerClass = maxFunctionsPerClass;
@@ -82,6 +113,15 @@ final class Context {
         slot++;
         this.instanceSlot = slot;
         slot++;
+
+        // long[] frame shared with outlined chunks of a split function
+        // and the int entry point of a chunk
+        if (reserveFrameSlot) {
+            this.frameSlot = slot;
+            slot += 2;
+        } else {
+            this.frameSlot = -1;
+        }
 
         // the long[] gets unboxed
         if (hasTooManyParameters(type)) {
@@ -162,6 +202,14 @@ final class Context {
 
     public int instanceSlot() {
         return instanceSlot;
+    }
+
+    public int frameSlot() {
+        return frameSlot;
+    }
+
+    public int entrySlot() {
+        return frameSlot + 1;
     }
 
     public int tempSlot() {

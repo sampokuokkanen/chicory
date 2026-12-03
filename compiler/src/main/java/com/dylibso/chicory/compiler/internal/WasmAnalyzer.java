@@ -25,6 +25,7 @@ import com.dylibso.chicory.wasm.types.Table;
 import com.dylibso.chicory.wasm.types.TableImport;
 import com.dylibso.chicory.wasm.types.ValType;
 import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.HashMap;
 import java.util.HashSet;
 import java.util.List;
@@ -41,10 +42,33 @@ final class WasmAnalyzer {
     static final class AnalysisResult {
         private final List<CompilerInstruction> instructions;
         private final int maxTempSlots;
+        // wasm operand stack depth before the instruction at each position of
+        // instructions, -1 if unknown/unreachable (null if not splittable)
+        private final int[] depthAt;
+        // wasm operand stack depth at each label, when known
+        private final Map<Long, Integer> labelDepth;
 
         AnalysisResult(List<CompilerInstruction> instructions, int maxTempSlots) {
+            this(instructions, maxTempSlots, null, Map.of());
+        }
+
+        AnalysisResult(
+                List<CompilerInstruction> instructions,
+                int maxTempSlots,
+                int[] depthAt,
+                Map<Long, Integer> labelDepth) {
             this.instructions = instructions;
             this.maxTempSlots = maxTempSlots;
+            this.depthAt = depthAt;
+            this.labelDepth = labelDepth;
+        }
+
+        int[] depthAt() {
+            return depthAt;
+        }
+
+        Map<Long, Integer> labelDepth() {
+            return labelDepth;
         }
 
         List<CompilerInstruction> instructions() {
@@ -247,8 +271,12 @@ final class WasmAnalyzer {
         stack.enterScope(FUNCTION_SCOPE, FunctionType.of(List.of(), functionType.returns()));
 
         int exitBlockDepth = -1;
+        Map<Integer, Integer> depthAt = new HashMap<>();
+        Map<Long, Integer> labelDepth = new HashMap<>();
         for (int idx = 0; idx < body.instructions().size(); idx++) {
             AnnotatedInstruction ins = body.instructions().get(idx);
+
+            depthAt.put(result.size(), exitBlockDepth < 0 ? stack.types().size() : -1);
 
             if (labels.contains(idx)) {
                 result.add(new CompilerInstruction(CompilerOpCode.LABEL, idx));
@@ -278,6 +306,10 @@ final class WasmAnalyzer {
                     }
                     stack.scopeRestore();
                 }
+            }
+
+            if (labels.contains(idx)) {
+                labelDepth.put((long) idx, stack.types().size());
             }
 
             switch (ins.opcode()) {
@@ -751,7 +783,15 @@ final class WasmAnalyzer {
         reverse(tryCatchBlockInstructions);
         result.addAll(0, tryCatchBlockInstructions);
 
-        return new AnalysisResult(result, computeMaxTempSlots(result));
+        int[] depths = null;
+        if (tryCatchBlockInstructions.isEmpty()) {
+            depths = new int[result.size() + 1];
+            Arrays.fill(depths, -1);
+            for (var e : depthAt.entrySet()) {
+                depths[e.getKey()] = e.getValue();
+            }
+        }
+        return new AnalysisResult(result, computeMaxTempSlots(result), depths, labelDepth);
     }
 
     private int computeMaxTempSlots(List<CompilerInstruction> instructions) {
