@@ -40,12 +40,23 @@ import java.util.stream.Stream;
 final class WasmAnalyzer {
 
     static final class AnalysisResult {
+        static final int UNKNOWN_DEPTH = -1;
+
         private final List<CompilerInstruction> instructions;
         private final int maxTempSlots;
-        // wasm operand stack depth before the instruction at each position of
-        // instructions, -1 if unknown/unreachable (null if not splittable)
+
+        /*
+         * Operand stack depths, used by FunctionSplitter to find where a function can be cut:
+         *
+         * - depthAt[pos] is the wasm operand stack depth before instructions.get(pos), recorded
+         *   once per wasm instruction at the position of the first compiler instruction it emits
+         *   (wasm instructions that emit nothing don't change the depth, so the last record for a
+         *   position wins). It is UNKNOWN_DEPTH in unreachable code, and depthAt is null when the
+         *   function isn't tracked or can't be split (it has try_table blocks).
+         * - labelDepth has the depth at each label of a reachable wasm instruction. Labels that are
+         *   only in unreachable code, and the synthetic labels of br_table unwinds, have no entry.
+         */
         private final int[] depthAt;
-        // wasm operand stack depth at each label, when known
         private final Map<Long, Integer> labelDepth;
 
         AnalysisResult(List<CompilerInstruction> instructions, int maxTempSlots) {
@@ -211,8 +222,12 @@ final class WasmAnalyzer {
         }
     }
 
+    /**
+     * Lowers a function to compiler instructions. With trackStackDepths, also records the operand
+     * stack depths that FunctionSplitter needs to split the function.
+     */
     @SuppressWarnings("checkstyle:modifiedcontrolvariable")
-    public AnalysisResult analyze(int funcId) {
+    public AnalysisResult analyze(int funcId, boolean trackStackDepths) {
         var functionType = functionTypes.get(funcId);
         var body = module.codeSection().getFunctionBody(funcId - functionImports);
         var stack = new TypeStack(module.typeSection());
@@ -271,12 +286,21 @@ final class WasmAnalyzer {
         stack.enterScope(FUNCTION_SCOPE, FunctionType.of(List.of(), functionType.returns()));
 
         int exitBlockDepth = -1;
-        Map<Integer, Integer> depthAt = new HashMap<>();
-        Map<Long, Integer> labelDepth = new HashMap<>();
+        // operand stack depths for FunctionSplitter, only tracked when it may split
+        int[] depthAt = trackStackDepths ? newDepths(body.instructions().size() + 1) : null;
+        Map<Long, Integer> labelDepth = trackStackDepths ? new HashMap<>() : Map.of();
         for (int idx = 0; idx < body.instructions().size(); idx++) {
             AnnotatedInstruction ins = body.instructions().get(idx);
 
-            depthAt.put(result.size(), exitBlockDepth < 0 ? stack.types().size() : -1);
+            if (trackStackDepths) {
+                depthAt =
+                        withDepth(
+                                depthAt,
+                                result.size(),
+                                exitBlockDepth < 0
+                                        ? stack.types().size()
+                                        : AnalysisResult.UNKNOWN_DEPTH);
+            }
 
             if (labels.contains(idx)) {
                 result.add(new CompilerInstruction(CompilerOpCode.LABEL, idx));
@@ -308,7 +332,7 @@ final class WasmAnalyzer {
                 }
             }
 
-            if (labels.contains(idx)) {
+            if (trackStackDepths && labels.contains(idx)) {
                 labelDepth.put((long) idx, stack.types().size());
             }
 
@@ -783,15 +807,32 @@ final class WasmAnalyzer {
         reverse(tryCatchBlockInstructions);
         result.addAll(0, tryCatchBlockInstructions);
 
+        // the prepended try-catch blocks shift positions, but such functions aren't split
         int[] depths = null;
-        if (tryCatchBlockInstructions.isEmpty()) {
-            depths = new int[result.size() + 1];
-            Arrays.fill(depths, -1);
-            for (var e : depthAt.entrySet()) {
-                depths[e.getKey()] = e.getValue();
-            }
+        if (trackStackDepths && tryCatchBlockInstructions.isEmpty()) {
+            depths =
+                    Arrays.copyOf(
+                            withDepth(depthAt, result.size(), AnalysisResult.UNKNOWN_DEPTH),
+                            result.size() + 1);
         }
         return new AnalysisResult(result, computeMaxTempSlots(result), depths, labelDepth);
+    }
+
+    private static int[] newDepths(int size) {
+        int[] depths = new int[size];
+        Arrays.fill(depths, AnalysisResult.UNKNOWN_DEPTH);
+        return depths;
+    }
+
+    // sets depths[pos], growing the array as needed
+    private static int[] withDepth(int[] depths, int pos, int depth) {
+        if (pos >= depths.length) {
+            int[] grown = newDepths(Math.max(pos + 1, depths.length * 2));
+            System.arraycopy(depths, 0, grown, 0, depths.length);
+            depths = grown;
+        }
+        depths[pos] = depth;
+        return depths;
     }
 
     private int computeMaxTempSlots(List<CompilerInstruction> instructions) {

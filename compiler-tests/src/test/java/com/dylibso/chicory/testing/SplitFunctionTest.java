@@ -3,8 +3,10 @@ package com.dylibso.chicory.testing;
 import static org.junit.jupiter.api.Assertions.assertArrayEquals;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
+import com.dylibso.chicory.compiler.FunctionSplitting;
 import com.dylibso.chicory.compiler.InterpreterFallback;
 import com.dylibso.chicory.compiler.MachineFactoryCompiler;
 import com.dylibso.chicory.compiler.internal.Compiler;
@@ -18,8 +20,6 @@ import java.util.HashMap;
 import java.util.Map;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicReference;
-import org.junit.jupiter.api.AfterEach;
-import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.objectweb.asm.ClassReader;
 import org.objectweb.asm.ClassVisitor;
@@ -28,36 +28,10 @@ import org.objectweb.asm.MethodVisitor;
 import org.objectweb.asm.Opcodes;
 import org.objectweb.asm.Type;
 
-/** Forces tiny split limits so that small functions are split into chunk methods. */
+/** Splits small functions with tiny limits, and compares them with the interpreter. */
 public class SplitFunctionTest {
 
-    private static final String[] PROPERTIES = {
-        "chicory.split.threshold", "chicory.split.budget", "chicory.split.min"
-    };
-    private final Map<String, String> saved = new HashMap<>();
-
-    @BeforeEach
-    public void forceSplitting() {
-        for (String name : PROPERTIES) {
-            saved.put(name, System.getProperty(name));
-        }
-        System.setProperty("chicory.split.threshold", "10");
-        System.setProperty("chicory.split.budget", "20");
-        System.setProperty("chicory.split.min", "2");
-    }
-
-    @AfterEach
-    public void restoreSplitting() {
-        // restore rather than clear, so a run with -Dchicory.split.* keeps its settings
-        for (String name : PROPERTIES) {
-            String value = saved.get(name);
-            if (value == null) {
-                System.clearProperty(name);
-            } else {
-                System.setProperty(name, value);
-            }
-        }
-    }
+    private static final FunctionSplitting FORCED = TestModule.FORCED_SPLITTING;
 
     private static String pad(int n) {
         var sb = new StringBuilder();
@@ -125,8 +99,13 @@ public class SplitFunctionTest {
         return Parser.parse(Wat2Wasm.parse(wat));
     }
 
-    private static Instance compiled(WasmModule module) {
-        return Instance.builder(module).withMachineFactory(MachineFactoryCompiler::compile).build();
+    private static Instance compiled(WasmModule module, FunctionSplitting splitting) {
+        return Instance.builder(module)
+                .withMachineFactory(
+                        MachineFactoryCompiler.builder(module)
+                                .withFunctionSplitting(splitting)
+                                .compile())
+                .build();
     }
 
     private static Instance interpreted(WasmModule module) {
@@ -140,9 +119,10 @@ public class SplitFunctionTest {
         int withEntries;
     }
 
-    private static CompilerResult compile(WasmModule module) {
+    private static CompilerResult compile(WasmModule module, FunctionSplitting splitting) {
         return Compiler.builder(module)
                 .withInterpreterFallback(InterpreterFallback.FAIL)
+                .withFunctionSplitting(splitting)
                 .build()
                 .compile();
     }
@@ -212,7 +192,7 @@ public class SplitFunctionTest {
     @Test
     public void splitFunctionsMatchTheInterpreter() {
         var module = module(MODULE);
-        var result = compile(module);
+        var result = compile(module, FORCED);
         assertTrue(result.interpretedFunctions().isEmpty());
         var chunks = chunks(result);
         // mix, bits, flow and vret (functions 1 to 4) are split; flow is entered mid-chunk
@@ -220,7 +200,7 @@ public class SplitFunctionTest {
             assertTrue(chunks.containsKey(funcId), "func_" + funcId + " is not split");
         }
         assertTrue(chunks.get(3).withEntries > 0, "flow has no chunk with interior entries");
-        var compiled = compiled(module);
+        var compiled = compiled(module, FORCED);
         var interpreted = interpreted(module);
 
         long[][] mixArgs = {
@@ -257,7 +237,6 @@ public class SplitFunctionTest {
 
     @Test
     public void oversizedChunkIsRetriedUnsplit() {
-        System.setProperty("chicory.split.budget", "40000");
         var sb = new StringBuilder("(module (func (export \"f\") (result i64) (local $x i64)\n");
         for (int i = 0; i < 16000; i++) {
             sb.append("i64.const ").append(1234567890123L + i).append(" local.set $x\n");
@@ -266,10 +245,12 @@ public class SplitFunctionTest {
         var module = module(sb.toString());
         // the single huge chunk exceeds the JVM method limit: compiled unsplit instead,
         // not interpreted (the FAIL fallback would throw)
-        var result = compile(module);
+        var result = compile(module, FORCED.withBudget(40000));
         assertTrue(result.interpretedFunctions().isEmpty());
         assertTrue(chunks(result).isEmpty());
-        assertEquals(1234567890123L + 15999, compiled(module).export("f").apply()[0]);
+        assertEquals(
+                1234567890123L + 15999,
+                compiled(module, FORCED.withBudget(40000)).export("f").apply()[0]);
     }
 
     @Test
@@ -282,8 +263,9 @@ public class SplitFunctionTest {
                                 + "(loop $l\n"
                                 + pad(60)
                                 + "br $l)))");
-        assertTrue(chunks(compile(module)).get(0).withEntries > 0, "no interior loop entry");
-        var spin = compiled(module).export("spin");
+        assertTrue(
+                chunks(compile(module, FORCED)).get(0).withEntries > 0, "no interior loop entry");
+        var spin = compiled(module, FORCED).export("spin");
 
         var thrown = new AtomicReference<Throwable>();
         var thread =
@@ -303,5 +285,40 @@ public class SplitFunctionTest {
         assertFalse(thread.isAlive(), "loop was not interrupted");
         assertTrue(thrown.get() instanceof ChicoryException, "unexpected: " + thrown.get());
         assertEquals("Thread interrupted", thrown.get().getMessage());
+    }
+
+    // a function over the default threshold (2500 instructions)
+    private static String hugeFunction() {
+        var sb = new StringBuilder("(module (func (export \"huge\") (result i32) (local $x i32)\n");
+        for (int i = 0; i < 1500; i++) {
+            sb.append("  (local.set $x (i32.add (local.get $x) (i32.const 1)))\n");
+        }
+        return sb.append("  (local.get $x)))").toString();
+    }
+
+    @Test
+    public void splittingIsDisabledByDefault() {
+        var module = module(hugeFunction());
+        assertTrue(chunks(Compiler.builder(module).build().compile()).isEmpty());
+        // the same function is split with the default sizes once enabled
+        var chunks = chunks(compile(module, FunctionSplitting.enabled()));
+        assertTrue(chunks.containsKey(0), "not split with FunctionSplitting.enabled()");
+        assertEquals(1500, compiled(module, FunctionSplitting.enabled()).export("huge").apply()[0]);
+    }
+
+    @Test
+    public void invalidSplittingOptionsAreRejected() {
+        assertThrows(
+                IllegalStateException.class, () -> FunctionSplitting.disabled().withBudget(10));
+        assertThrows(
+                IllegalArgumentException.class, () -> FunctionSplitting.enabled().withMinChunk(0));
+        var module = module(MODULE);
+        var tooSmallBudget = FunctionSplitting.enabled().withBudget(10).withMinChunk(20);
+        assertThrows(
+                IllegalArgumentException.class,
+                () -> Compiler.builder(module).withFunctionSplitting(tooSmallBudget));
+        assertEquals(
+                FunctionSplitting.enabled().withBudget(10),
+                FunctionSplitting.enabled().withBudget(10));
     }
 }

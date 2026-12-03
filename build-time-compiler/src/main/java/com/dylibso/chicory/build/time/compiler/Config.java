@@ -1,7 +1,9 @@
 package com.dylibso.chicory.build.time.compiler;
 
+import com.dylibso.chicory.compiler.FunctionSplitting;
 import com.dylibso.chicory.compiler.InterpreterFallback;
 import java.nio.file.Path;
+import java.util.Objects;
 import java.util.Set;
 import java.util.StringJoiner;
 
@@ -42,6 +44,11 @@ public final class Config {
     private final Set<Integer> interpretedFunctions;
 
     /**
+     * whether and how to split huge functions into several methods
+     */
+    private final FunctionSplitting functionSplitting;
+
+    /**
      * the fully qualified name of the user's class for which to generate module interface wrappers
      */
     private final String moduleInterface;
@@ -54,6 +61,7 @@ public final class Config {
             Path targetWasmFolder,
             InterpreterFallback interpreterFallback,
             Set<Integer> interpretedFunctions,
+            FunctionSplitting functionSplitting,
             String moduleInterface) {
         this.wasmFile = wasmFile;
         this.name = name;
@@ -62,6 +70,7 @@ public final class Config {
         this.targetWasmFolder = targetWasmFolder;
         this.interpreterFallback = interpreterFallback;
         this.interpretedFunctions = interpretedFunctions;
+        this.functionSplitting = functionSplitting;
         this.moduleInterface = moduleInterface;
     }
 
@@ -91,6 +100,10 @@ public final class Config {
 
     public Set<Integer> interpretedFunctions() {
         return interpretedFunctions;
+    }
+
+    public FunctionSplitting functionSplitting() {
+        return functionSplitting;
     }
 
     public String moduleInterface() {
@@ -125,6 +138,7 @@ public final class Config {
         private Path targetWasmFolder;
         private InterpreterFallback interpreterFallback = InterpreterFallback.FAIL;
         private Set<Integer> interpretedFunctions;
+        private FunctionSplitting functionSplitting = FunctionSplitting.disabled();
         private String moduleInterface;
 
         private Builder() {}
@@ -164,6 +178,12 @@ public final class Config {
             return this;
         }
 
+        public Builder withFunctionSplitting(FunctionSplitting functionSplitting) {
+            this.functionSplitting =
+                    Objects.requireNonNull(functionSplitting, "functionSplitting").validate();
+            return this;
+        }
+
         public Builder withModuleInterface(String moduleInterface) {
             this.moduleInterface = moduleInterface;
             return this;
@@ -178,6 +198,7 @@ public final class Config {
                     targetWasmFolder,
                     interpreterFallback,
                     interpretedFunctions,
+                    functionSplitting,
                     moduleInterface);
         }
     }

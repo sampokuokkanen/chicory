@@ -5,6 +5,8 @@ import static com.dylibso.chicory.compiler.internal.CompilerUtil.callDispatchMet
 import static com.dylibso.chicory.compiler.internal.CompilerUtil.callIndirectMethodName;
 import static com.dylibso.chicory.compiler.internal.CompilerUtil.callIndirectMethodType;
 import static com.dylibso.chicory.compiler.internal.CompilerUtil.callMethodName;
+import static com.dylibso.chicory.compiler.internal.CompilerUtil.chunkMethodName;
+import static com.dylibso.chicory.compiler.internal.CompilerUtil.chunkMethodType;
 import static com.dylibso.chicory.compiler.internal.CompilerUtil.classNameForCallIndirect;
 import static com.dylibso.chicory.compiler.internal.CompilerUtil.classNameForDispatch;
 import static com.dylibso.chicory.compiler.internal.CompilerUtil.defaultValue;
@@ -13,6 +15,7 @@ import static com.dylibso.chicory.compiler.internal.CompilerUtil.emitInvokeStati
 import static com.dylibso.chicory.compiler.internal.CompilerUtil.emitInvokeVirtual;
 import static com.dylibso.chicory.compiler.internal.CompilerUtil.emitJvmToLong;
 import static com.dylibso.chicory.compiler.internal.CompilerUtil.emitLongToJvm;
+import static com.dylibso.chicory.compiler.internal.CompilerUtil.funcIdOfMethod;
 import static com.dylibso.chicory.compiler.internal.CompilerUtil.hasTooManyParameters;
 import static com.dylibso.chicory.compiler.internal.CompilerUtil.internalClassName;
 import static com.dylibso.chicory.compiler.internal.CompilerUtil.jvmReturnType;
@@ -53,6 +56,7 @@ import static org.objectweb.asm.Type.getMethodDescriptor;
 import static org.objectweb.asm.Type.getType;
 import static org.objectweb.asm.commons.InstructionAdapter.OBJECT_TYPE;
 
+import com.dylibso.chicory.compiler.FunctionSplitting;
 import com.dylibso.chicory.compiler.InterpreterFallback;
 import com.dylibso.chicory.runtime.Instance;
 import com.dylibso.chicory.runtime.Machine;
@@ -122,6 +126,7 @@ public final class Compiler {
     private final WasmAnalyzer analyzer;
     private final int functionImports;
     private final InterpreterFallback interpreterFallback;
+    private final FunctionSplitting functionSplitting;
     // split functions whose split form was still too large for the JVM: retried unsplit
     private final Set<Integer> unsplitFunctions = new HashSet<>();
     private final Set<Integer> splitFunctions = new HashSet<>();
@@ -142,8 +147,10 @@ public final class Compiler {
             String className,
             int maxFunctionsPerClass,
             InterpreterFallback interpreterFallback,
+            FunctionSplitting functionSplitting,
             Set<Integer> interpretedFunctions,
             Supplier<ClassCollector> classCollectorFactory) {
+        this.functionSplitting = functionSplitting;
         this.className = requireNonNull(className, "className");
         this.module = requireNonNull(module, "module");
         this.analyzer = new WasmAnalyzer(module);
@@ -197,6 +204,7 @@ public final class Compiler {
         private String className;
         private int maxFunctionsPerClass;
         private InterpreterFallback interpreterFallback;
+        private FunctionSplitting functionSplitting = FunctionSplitting.disabled();
         private Set<Integer> interpretedFunctions;
         private Supplier<ClassCollector> classCollectorFactory;
 
@@ -221,6 +229,13 @@ public final class Compiler {
 
         public Builder withInterpretedFunctions(Set<Integer> interpretedFunctions) {
             this.interpretedFunctions = interpretedFunctions;
+            return this;
+        }
+
+        /** Split huge functions into JIT-sized methods; disabled by default. */
+        public Builder withFunctionSplitting(FunctionSplitting functionSplitting) {
+            this.functionSplitting =
+                    requireNonNull(functionSplitting, "functionSplitting").validate();
             return this;
         }
 
@@ -249,6 +264,7 @@ public final class Compiler {
                     className,
                     maxFunctionsPerClass,
                     interpreterFallback,
+                    functionSplitting,
                     interpretedFunctions,
                     classCollectorFactory);
         }
@@ -481,21 +497,11 @@ public final class Compiler {
                     } else {
                         body = module.codeSection().getFunctionBody(i - functionImports);
                         var bodyCopy = body;
-                        WasmAnalyzer.AnalysisResult analysis = null;
-                        List<FunctionSplitter.Chunk> chunks = List.of();
-                        if (!interpretedFunctions.contains(funcId)) {
-                            analysis = analyzer.analyze(funcId);
-                            if (!unsplitFunctions.contains(funcId)) {
-                                chunks =
-                                        FunctionSplitter.plan(
-                                                funcId, type, body, analysis, moduleHasTailCalls);
-                            }
-                            if (!chunks.isEmpty()) {
-                                splitFunctions.add(funcId);
-                            }
-                        }
-                        var analysisCopy = analysis;
-                        var chunksCopy = chunks;
+                        // interpreted functions don't need a plan
+                        var plan =
+                                interpretedFunctions.contains(funcId)
+                                        ? null
+                                        : planFunction(funcId, type, body);
 
                         emitFunction(
                                 classWriter,
@@ -508,15 +514,15 @@ public final class Compiler {
                                                 funcId,
                                                 type,
                                                 bodyCopy,
-                                                analysisCopy,
-                                                chunksCopy,
+                                                plan,
                                                 asm));
 
-                        for (int k = 0; k < chunks.size(); k++) {
-                            var chunk = chunks.get(k);
+                        int chunkCount = plan == null ? 0 : plan.chunks.size();
+                        for (int k = 0; k < chunkCount; k++) {
+                            int chunkIndex = k;
                             emitFunction(
                                     classWriter,
-                                    chunkMethodName(funcId, k),
+                                    chunkMethodName(funcId, chunkIndex),
                                     chunkMethodType(type),
                                     true,
                                     asm ->
@@ -525,8 +531,8 @@ public final class Compiler {
                                                     funcId,
                                                     type,
                                                     bodyCopy,
-                                                    analysisCopy,
-                                                    chunk,
+                                                    plan,
+                                                    chunkIndex,
                                                     asm));
                         }
 
@@ -663,11 +669,19 @@ public final class Compiler {
         return expectedType.equals(functionTypes.get(funcIdx));
     }
 
-    // func_N, or func_N$k for chunk k of a split function
-    private static int funcIdOfMethod(String methodName) {
-        String id = methodName.substring("func_".length());
-        int chunk = id.indexOf('$');
-        return Integer.parseInt(chunk < 0 ? id : id.substring(0, chunk));
+    private FunctionSplitter.SplitPlan planFunction(
+            int funcId, FunctionType type, FunctionBody body) {
+        var analysis = analyzer.analyze(funcId, functionSplitting.isEnabled());
+        if (unsplitFunctions.contains(funcId)) {
+            return new FunctionSplitter.SplitPlan(analysis, List.of());
+        }
+        var plan =
+                FunctionSplitter.plan(
+                        functionSplitting, funcId, type, body, analysis, moduleHasTailCalls);
+        if (plan.isSplit()) {
+            splitFunctions.add(funcId);
+        }
+        return plan;
     }
 
     private static RuntimeException handleMethodTooLarge(
@@ -1401,6 +1415,29 @@ public final class Compiler {
         }
     }
 
+    private Context newContext(
+            String internalClassName,
+            int funcId,
+            FunctionType type,
+            FunctionBody body,
+            WasmAnalyzer.AnalysisResult analysis,
+            boolean split) {
+        return new Context(
+                module,
+                internalClassName,
+                maxFunctionsPerClass,
+                analyzer.globalTypes(),
+                functionTypes,
+                funcId,
+                type,
+                body,
+                tailCallFunctions,
+                tailCallTypes,
+                useBridgeClasses ? callIndirectClassResolver : typeId -> internalClassName,
+                analysis.maxTempSlots(),
+                split);
+    }
+
     // implements the body of:
     // public static <TypeR> func_xxx(<TypeN> ArgN..., Memory memory, Instance instance)
     private void compileFunction(
@@ -1408,8 +1445,7 @@ public final class Compiler {
             int funcId,
             FunctionType type,
             FunctionBody body,
-            WasmAnalyzer.AnalysisResult analysis,
-            List<FunctionSplitter.Chunk> chunks,
+            FunctionSplitter.SplitPlan plan,
             InstructionAdapter asm) {
 
         if (interpretedFunctions.contains(funcId)) {
@@ -1431,24 +1467,8 @@ public final class Compiler {
             return;
         }
 
-        List<CompilerInstruction> instructions = analysis.instructions();
-        boolean split = !chunks.isEmpty();
-
-        var ctx =
-                new Context(
-                        module,
-                        internalClassName,
-                        maxFunctionsPerClass,
-                        analyzer.globalTypes(),
-                        functionTypes,
-                        funcId,
-                        type,
-                        body,
-                        tailCallFunctions,
-                        tailCallTypes,
-                        useBridgeClasses ? callIndirectClassResolver : typeId -> internalClassName,
-                        analysis.maxTempSlots(),
-                        split);
+        List<CompilerInstruction> instructions = plan.analysis.instructions();
+        var ctx = newContext(internalClassName, funcId, type, body, plan.analysis, plan.isSplit());
 
         int localsCount = type.params().size();
         if (hasTooManyParameters(type)) {
@@ -1473,108 +1493,49 @@ public final class Compiler {
             asm.store(ctx.localSlotIndex(i), asmType(localType));
         }
 
-        // allocate labels for all label targets
+        if (plan.isSplit()) {
+            new SplitFunctionEmitter(ctx, plan, asm).emitFunction();
+            return;
+        }
+
+        Map<Long, Label> labels = allocateLabels(instructions);
+
+        // track targets to detect backward jumps
+        Set<Long> visitedTargets = new HashSet<>();
+
+        // compile the function body
+        for (CompilerInstruction ins : instructions) {
+            emitInstruction(ctx, ins, labels::get, visitedTargets, asm);
+        }
+    }
+
+    // implements the body of chunk k of a split function:
+    // public static int func_xxx$k(<TypeN> ArgN..., Memory memory, Instance instance,
+    //                              long[] frame, int entry)
+    private void compileChunk(
+            String internalClassName,
+            int funcId,
+            FunctionType type,
+            FunctionBody body,
+            FunctionSplitter.SplitPlan plan,
+            int chunkIndex,
+            InstructionAdapter asm) {
+        var ctx = newContext(internalClassName, funcId, type, body, plan.analysis, true);
+        new SplitFunctionEmitter(ctx, plan, asm).emitChunk(chunkIndex);
+    }
+
+    // allocate labels for all label targets
+    static Map<Long, Label> allocateLabels(List<CompilerInstruction> instructions) {
         Map<Long, Label> labels = new HashMap<>();
         for (var ins : instructions) {
             for (long target : ins.labelTargets()) {
                 labels.put(target, new Label());
             }
         }
-
-        // track targets to detect backward jumps
-        Set<Long> visitedTargets = new HashSet<>();
-
-        if (split) {
-            int totalLocals = type.params().size() + body.localTypes().size();
-            asm.iconst(totalLocals + 1);
-            asm.newarray(LONG_TYPE);
-            asm.store(ctx.frameSlot(), OBJECT_TYPE);
-            // locals that only chunks touch live in the frame: give them their
-            // default value there (a new long[] is all zeros, but null refs are -1)
-            for (int i = type.params().size(); i < totalLocals; i++) {
-                var localType = localType(type, body, i);
-                Object value = defaultValue(localType);
-                if (value instanceof Number && ((Number) value).longValue() != 0) {
-                    asm.load(ctx.frameSlot(), OBJECT_TYPE);
-                    asm.iconst(i);
-                    asm.visitLdcInsn(value);
-                    emitJvmToLong(asm, localType);
-                    asm.astore(LONG_TYPE);
-                }
-            }
-        }
-        Label returnFromFrame = new Label();
-        boolean needReturnFromFrame = false;
-        // locals the parent itself touches; the others live only in the frame
-        Set<Integer> parentLocals = new HashSet<>();
-        for (int i = 0; i < type.params().size(); i++) {
-            parentLocals.add(i);
-        }
-        for (int pos = 0, c = 0; pos < instructions.size(); pos++) {
-            if (c < chunks.size() && chunks.get(c).start == pos) {
-                pos = chunks.get(c++).end - 1;
-                continue;
-            }
-            switch (instructions.get(pos).opcode()) {
-                case LOCAL_GET:
-                case LOCAL_SET:
-                case LOCAL_TEE:
-                    parentLocals.add((int) instructions.get(pos).operand(0));
-                    break;
-                default:
-                    break;
-            }
-        }
-        Label[] callSites = new Label[chunks.size()];
-        for (int k = 0; k < callSites.length; k++) {
-            callSites[k] = new Label();
-        }
-
-        // compile the function body
-        int nextChunk = 0;
-        for (int pos = 0; pos < instructions.size(); pos++) {
-            if (nextChunk < chunks.size() && chunks.get(nextChunk).start == pos) {
-                var chunk = chunks.get(nextChunk);
-                emitChunkCall(
-                        ctx,
-                        instructions,
-                        chunk,
-                        nextChunk,
-                        labels,
-                        visitedTargets,
-                        returnFromFrame,
-                        callSites[nextChunk],
-                        parentLocals,
-                        asm);
-                needReturnFromFrame |= chunk.hasReturn;
-                nextChunk++;
-                pos = chunk.end - 1;
-                continue;
-            }
-            emitInstruction(ctx, instructions.get(pos), labels::get, visitedTargets, asm);
-        }
-
-        if (needReturnFromFrame) {
-            asm.mark(returnFromFrame);
-            emitReturnFromFrame(ctx, asm);
-        }
-
-        // jumps into the middle of a chunk enter it with an entry index
-        for (int k = 0; k < chunks.size(); k++) {
-            var entries = chunks.get(k).entries;
-            for (int i = 0; i < entries.size(); i++) {
-                Label label = labels.get(entries.get(i));
-                if (label != null) {
-                    asm.mark(label);
-                    asm.iconst(i + 1);
-                    asm.store(ctx.entrySlot(), INT_TYPE);
-                    asm.goTo(callSites[k]);
-                }
-            }
-        }
+        return labels;
     }
 
-    private static void emitInstruction(
+    static void emitInstruction(
             Context ctx,
             CompilerInstruction ins,
             LongFunction<Label> labels,
@@ -1638,224 +1599,5 @@ public final class Compiler {
                 }
                 emitter.emit(ctx, ins, asm);
         }
-    }
-
-    // --- outlined chunks of huge functions (see FunctionSplitter) ---
-
-    private static String chunkMethodName(int funcId, int k) {
-        return methodNameForFunc(funcId) + "$" + k;
-    }
-
-    // int func_N$k(<params>..., Memory, Instance, long[] frame, int entry)
-    private static MethodType chunkMethodType(FunctionType type) {
-        return methodTypeFor(type)
-                .changeReturnType(int.class)
-                .appendParameterTypes(long[].class, int.class);
-    }
-
-    private static boolean isParam(FunctionType type, int local) {
-        return local < type.params().size();
-    }
-
-    private static void emitLocalToFrame(Context ctx, int local, InstructionAdapter asm) {
-        var t = localType(ctx.getType(), ctx.getBody(), local);
-        asm.load(ctx.frameSlot(), OBJECT_TYPE);
-        asm.iconst(local);
-        asm.load(ctx.localSlotIndex(local), asmType(t));
-        emitJvmToLong(asm, t);
-        asm.astore(LONG_TYPE);
-    }
-
-    private static void emitLocalFromFrame(Context ctx, int local, InstructionAdapter asm) {
-        var t = localType(ctx.getType(), ctx.getBody(), local);
-        asm.load(ctx.frameSlot(), OBJECT_TYPE);
-        asm.iconst(local);
-        asm.aload(LONG_TYPE);
-        emitLongToJvm(asm, t);
-        asm.store(ctx.localSlotIndex(local), asmType(t));
-    }
-
-    private static int returnFrameIndex(Context ctx) {
-        return ctx.getType().params().size() + ctx.getBody().localTypes().size();
-    }
-
-    private static void emitReturnFromFrame(Context ctx, InstructionAdapter asm) {
-        var type = ctx.getType();
-        if (type.returns().isEmpty()) {
-            asm.areturn(VOID_TYPE);
-            return;
-        }
-        var t = type.returns().get(0);
-        asm.load(ctx.frameSlot(), OBJECT_TYPE);
-        asm.iconst(returnFrameIndex(ctx));
-        asm.aload(LONG_TYPE);
-        emitLongToJvm(asm, t);
-        asm.areturn(asmType(t));
-    }
-
-    private void emitChunkCall(
-            Context ctx,
-            List<CompilerInstruction> instructions,
-            FunctionSplitter.Chunk chunk,
-            int k,
-            Map<Long, Label> labels,
-            Set<Long> visitedTargets,
-            Label returnFromFrame,
-            Label callSite,
-            Set<Integer> parentLocals,
-            InstructionAdapter asm) {
-        var type = ctx.getType();
-        // leading labels are the chunk's entry points
-        for (int i = chunk.start;
-                i < chunk.end && instructions.get(i).opcode() == CompilerOpCode.LABEL;
-                i++) {
-            long id = instructions.get(i).operand(0);
-            Label label = labels.get(id);
-            if (label != null) {
-                asm.mark(label);
-                visitedTargets.add(id);
-            }
-        }
-        asm.iconst(0);
-        asm.store(ctx.entrySlot(), INT_TYPE);
-        asm.mark(callSite);
-        // the chunk's interior entry labels are now behind us: jumps to them are
-        // backward jumps that must check for interruption
-        visitedTargets.addAll(chunk.entries);
-        for (int local : chunk.used) {
-            if (!isParam(type, local) && parentLocals.contains(local)) {
-                emitLocalToFrame(ctx, local, asm);
-            }
-        }
-        for (int i = 0; i < type.params().size(); i++) {
-            asm.load(ctx.localSlotIndex(i), asmType(type.params().get(i)));
-        }
-        asm.load(ctx.memorySlot(), OBJECT_TYPE);
-        asm.load(ctx.instanceSlot(), OBJECT_TYPE);
-        asm.load(ctx.frameSlot(), OBJECT_TYPE);
-        asm.load(ctx.entrySlot(), INT_TYPE);
-        asm.invokestatic(
-                ctx.classNameForFuncGroup(ctx.internalClassName(), ctx.getId()),
-                chunkMethodName(ctx.getId(), k),
-                chunkMethodType(type).toMethodDescriptorString(),
-                false);
-        for (int local : chunk.written) {
-            if (parentLocals.contains(local)) {
-                emitLocalFromFrame(ctx, local, asm);
-            }
-        }
-        // a backward exit may close a loop through the parent
-        if (chunk.exits.stream().anyMatch(visitedTargets::contains)) {
-            emitInvokeStatic(asm, CHECK_INTERRUPTION);
-        }
-        // exit code: -1 return, 0 fall through, i + 1 jump to exits[i]
-        Label next = new Label();
-        Label[] table = new Label[chunk.exits.size() + 2];
-        table[0] = chunk.hasReturn ? returnFromFrame : next;
-        table[1] = next;
-        for (int i = 0; i < chunk.exits.size(); i++) {
-            table[i + 2] = labels.get(chunk.exits.get(i));
-        }
-        asm.tableswitch(-1, chunk.exits.size(), next, table);
-        asm.mark(next);
-    }
-
-    private void compileChunk(
-            String internalClassName,
-            int funcId,
-            FunctionType type,
-            FunctionBody body,
-            WasmAnalyzer.AnalysisResult analysis,
-            FunctionSplitter.Chunk chunk,
-            InstructionAdapter asm) {
-        var instructions = analysis.instructions();
-        var ctx =
-                new Context(
-                        module,
-                        internalClassName,
-                        maxFunctionsPerClass,
-                        analyzer.globalTypes(),
-                        functionTypes,
-                        funcId,
-                        type,
-                        body,
-                        tailCallFunctions,
-                        tailCallTypes,
-                        useBridgeClasses ? callIndirectClassResolver : typeId -> internalClassName,
-                        analysis.maxTempSlots(),
-                        true);
-
-        for (int local : chunk.used) {
-            if (!isParam(type, local)) {
-                emitLocalFromFrame(ctx, local, asm);
-            }
-        }
-
-        Map<Long, Label> internal = new HashMap<>();
-        for (int i = chunk.start; i < chunk.end; i++) {
-            var ins = instructions.get(i);
-            if (ins.opcode() == CompilerOpCode.LABEL) {
-                internal.put(ins.operand(0), new Label());
-            }
-        }
-        Map<Long, Label> stubs = new HashMap<>();
-        for (long exit : chunk.exits) {
-            stubs.put(exit, new Label());
-        }
-        LongFunction<Label> labels =
-                id -> {
-                    Label l = internal.get(id);
-                    return l != null ? l : stubs.get(id);
-                };
-
-        if (!chunk.entries.isEmpty()) {
-            Label start = new Label();
-            Label[] table = new Label[chunk.entries.size() + 1];
-            table[0] = start;
-            for (int i = 0; i < chunk.entries.size(); i++) {
-                table[i + 1] = internal.get(chunk.entries.get(i));
-            }
-            asm.load(ctx.entrySlot(), INT_TYPE);
-            asm.tableswitch(0, chunk.entries.size(), start, table);
-            asm.mark(start);
-        }
-
-        Set<Long> visitedTargets = new HashSet<>();
-        for (int i = chunk.start; i < chunk.end; i++) {
-            var ins = instructions.get(i);
-            if (ins.opcode() == CompilerOpCode.RETURN) {
-                if (!type.returns().isEmpty()) {
-                    var t = type.returns().get(0);
-                    emitJvmToLong(asm, t);
-                    asm.store(ctx.tempSlot(), LONG_TYPE);
-                    asm.load(ctx.frameSlot(), OBJECT_TYPE);
-                    asm.iconst(returnFrameIndex(ctx));
-                    asm.load(ctx.tempSlot(), LONG_TYPE);
-                    asm.astore(LONG_TYPE);
-                }
-                asm.iconst(-1);
-                asm.areturn(INT_TYPE);
-                continue;
-            }
-            emitInstruction(ctx, ins, labels, visitedTargets, asm);
-        }
-
-        // fall through past the end of the chunk; all exits share one writeback
-        Label writeBack = new Label();
-        asm.iconst(0);
-        asm.store(ctx.entrySlot(), INT_TYPE);
-        asm.goTo(writeBack);
-        for (int i = 0; i < chunk.exits.size(); i++) {
-            asm.mark(stubs.get(chunk.exits.get(i)));
-            asm.iconst(i + 1);
-            asm.store(ctx.entrySlot(), INT_TYPE);
-            asm.goTo(writeBack);
-        }
-        asm.mark(writeBack);
-        for (int local : chunk.written) {
-            emitLocalToFrame(ctx, local, asm);
-        }
-        asm.load(ctx.entrySlot(), INT_TYPE);
-        asm.areturn(INT_TYPE);
     }
 }

@@ -265,6 +265,25 @@ final class CompilerUtil {
         return "func_" + funcId;
     }
 
+    // chunk k of split function funcId (see SplitFunctionEmitter)
+    static String chunkMethodName(int funcId, int k) {
+        return methodNameForFunc(funcId) + "$" + k;
+    }
+
+    // int func_N$k(<params>..., Memory, Instance, long[] frame, int entry)
+    static MethodType chunkMethodType(FunctionType type) {
+        return methodTypeFor(type)
+                .changeReturnType(int.class)
+                .appendParameterTypes(long[].class, int.class);
+    }
+
+    // the function index of method func_N or chunk method func_N$k
+    static int funcIdOfMethod(String methodName) {
+        String id = methodName.substring("func_".length());
+        int chunk = id.indexOf('$');
+        return Integer.parseInt(chunk < 0 ? id : id.substring(0, chunk));
+    }
+
     static String callMethodName(int funcId) {
         return "call_" + funcId;
     }

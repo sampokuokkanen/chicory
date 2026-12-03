@@ -64,6 +64,7 @@ public class Generator {
                         .withClassCollectorFactory(ByteClassCollector::new)
                         .withInterpreterFallback(config.interpreterFallback())
                         .withInterpretedFunctions(config.interpretedFunctions())
+                        .withFunctionSplitting(config.functionSplitting())
                         .build();
         var result = compiler.compile();
 
