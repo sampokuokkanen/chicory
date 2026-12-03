@@ -1,0 +1,217 @@
+package com.dylibso.chicory.testing;
+
+import static org.junit.jupiter.api.Assertions.assertArrayEquals;
+import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.junit.jupiter.api.Assertions.assertThrows;
+import static org.junit.jupiter.api.Assertions.assertTrue;
+
+import com.dylibso.chicory.compiler.MachineFactoryCompiler;
+import com.dylibso.chicory.compiler.internal.Compiler;
+import com.dylibso.chicory.runtime.Instance;
+import com.dylibso.chicory.wabt.Wat2Wasm;
+import com.dylibso.chicory.wasm.ChicoryException;
+import com.dylibso.chicory.wasm.Parser;
+import com.dylibso.chicory.wasm.WasmModule;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicReference;
+import org.junit.jupiter.api.AfterEach;
+import org.junit.jupiter.api.BeforeEach;
+import org.junit.jupiter.api.Test;
+import org.objectweb.asm.ClassReader;
+import org.objectweb.asm.ClassVisitor;
+import org.objectweb.asm.MethodVisitor;
+import org.objectweb.asm.Opcodes;
+
+/** Forces tiny split limits so that small functions are split into chunk methods. */
+public class SplitFunctionTest {
+
+    @BeforeEach
+    public void forceSplitting() {
+        System.setProperty("chicory.split.threshold", "10");
+        System.setProperty("chicory.split.budget", "20");
+        System.setProperty("chicory.split.min", "2");
+    }
+
+    @AfterEach
+    public void resetSplitting() {
+        System.clearProperty("chicory.split.threshold");
+        System.clearProperty("chicory.split.budget");
+        System.clearProperty("chicory.split.min");
+    }
+
+    private static String pad(int n) {
+        var sb = new StringBuilder();
+        for (int i = 0; i < n; i++) {
+            sb.append("i32.const ").append(i).append(" local.set $z\n");
+        }
+        return sb.toString();
+    }
+
+    private static final String MODULE =
+            "(module\n"
+                    + "(global $g (mut i32) (i32.const 0))\n"
+                    + "(func (export \"g\") (result i32) global.get $g)\n"
+                    // locals of every scalar type, a parameter written inside a chunk
+                    + "(func (export \"mix\") (param $p i32) (param $f f32) (param $d f64)"
+                    + " (result f64)\n"
+                    + "(local $r funcref) (local $x i32) (local $y f32) (local $h f64)"
+                    + " (local $z i32)\n"
+                    + pad(20)
+                    + "local.get $r ref.is_null local.set $x\n"
+                    + pad(20)
+                    + "local.get $f local.set $y\n"
+                    + pad(20)
+                    + "local.get $p i32.const 1 i32.add local.set $p\n"
+                    + pad(20)
+                    + "local.get $d f64.const 1 f64.add local.set $h\n"
+                    + pad(20)
+                    + "local.get $y f64.promote_f32 local.get $h f64.add"
+                    + " local.get $p f64.convert_i32_s f64.add"
+                    + " local.get $x f64.convert_i32_s f64.add)\n"
+                    // f32 bits must survive the long[] frame unchanged
+                    + "(func (export \"bits\") (param $f f32) (result i32) (local $y f32)"
+                    + " (local $z i32)\n"
+                    + pad(20)
+                    + "local.get $f local.set $y\n"
+                    + pad(20)
+                    + "local.get $y i32.reinterpret_f32)\n"
+                    // br_table into case blocks, exits out of chunks, return from a chunk
+                    + "(func (export \"flow\") (param $n i32) (result i32) (local $acc i32)"
+                    + " (local $i i32) (local $z i32)\n"
+                    + "(block $done (loop $top\n"
+                    + "local.get $i local.get $n i32.ge_u br_if $done\n"
+                    + "(block $end (block $k2 (block $k1 (block $k0\n"
+                    + "local.get $i i32.const 3 i32.rem_u br_table $k0 $k1 $k2)\n"
+                    + pad(15)
+                    + "local.get $acc i32.const 1 i32.add local.set $acc br $end)\n"
+                    + pad(15)
+                    + "local.get $acc i32.const 10 i32.add local.set $acc br $end)\n"
+                    + pad(15)
+                    + "local.get $acc i32.const 100 i32.add local.set $acc\n"
+                    + "local.get $acc i32.const 3000 i32.gt_u if local.get $acc"
+                    + " i32.const 7 i32.mul return end)\n"
+                    + pad(15)
+                    + "local.get $i i32.const 1 i32.add local.set $i br $top))\n"
+                    + "local.get $acc)\n"
+                    // return without a value from a chunk
+                    + "(func (export \"vret\") (param $n i32) (local $z i32)\n"
+                    + pad(20)
+                    + "local.get $n i32.eqz if return end\n"
+                    + pad(20)
+                    + "local.get $n global.set $g)\n"
+                    + ")";
+
+    private static WasmModule module(String wat) {
+        return Parser.parse(Wat2Wasm.parse(wat));
+    }
+
+    private static Instance compiled(WasmModule module) {
+        return Instance.builder(module).withMachineFactory(MachineFactoryCompiler::compile).build();
+    }
+
+    private static Instance interpreted(WasmModule module) {
+        return Instance.builder(module).build();
+    }
+
+    private static boolean hasChunkMethods(WasmModule module) {
+        var found = new boolean[1];
+        for (byte[] bytes : Compiler.builder(module).build().compile().classBytes().values()) {
+            new ClassReader(bytes)
+                    .accept(
+                            new ClassVisitor(Opcodes.ASM9) {
+                                @Override
+                                public MethodVisitor visitMethod(
+                                        int access,
+                                        String name,
+                                        String descriptor,
+                                        String signature,
+                                        String[] exceptions) {
+                                    if (name.startsWith("func_") && name.contains("$")) {
+                                        found[0] = true;
+                                    }
+                                    return null;
+                                }
+                            },
+                            ClassReader.SKIP_CODE);
+        }
+        return found[0];
+    }
+
+    @Test
+    public void splitFunctionsMatchTheInterpreter() {
+        var module = module(MODULE);
+        assertTrue(hasChunkMethods(module));
+        var compiled = compiled(module);
+        var interpreted = interpreted(module);
+
+        long[][] mixArgs = {
+            {5, Float.floatToRawIntBits(1.5f), Double.doubleToRawLongBits(2.25)},
+            {-3, Float.floatToRawIntBits(-0.0f), Double.doubleToRawLongBits(Double.NaN)},
+        };
+        for (long[] args : mixArgs) {
+            assertArrayEquals(
+                    interpreted.export("mix").apply(args), compiled.export("mix").apply(args));
+        }
+        // the funcref local reads as null: 1.5 + 3.25 + 6 + 1
+        assertEquals(
+                11.75,
+                Double.longBitsToDouble(
+                        compiled.export("mix")
+                                .apply(mixArgs[0][0], mixArgs[0][1], mixArgs[0][2])[0]));
+
+        for (int bits : new int[] {0x7fa00001, 0xffc00000, 0x3fc00000, 0x80000000}) {
+            assertEquals(bits, (int) compiled.export("bits").apply(bits)[0]);
+        }
+
+        for (int n : new int[] {0, 1, 2, 3, 7, 50, 100, 200}) {
+            assertArrayEquals(
+                    interpreted.export("flow").apply(n),
+                    compiled.export("flow").apply(n),
+                    "n=" + n);
+        }
+
+        compiled.export("vret").apply(0);
+        assertEquals(0, compiled.export("g").apply()[0]);
+        compiled.export("vret").apply(42);
+        assertEquals(42, compiled.export("g").apply()[0]);
+    }
+
+    @Test
+    public void oversizedChunkIsRetriedUnsplit() {
+        System.setProperty("chicory.split.budget", "40000");
+        var sb = new StringBuilder("(module (func (export \"f\") (result i64) (local $x i64)\n");
+        for (int i = 0; i < 16000; i++) {
+            sb.append("i64.const ").append(1234567890123L + i).append(" local.set $x\n");
+        }
+        sb.append("local.get $x))");
+        var module = module(sb.toString());
+        // the single huge chunk exceeds the JVM method limit: compiled unsplit instead
+        assertFalse(hasChunkMethods(module));
+        assertEquals(1234567890123L + 15999, compiled(module).export("f").apply()[0]);
+    }
+
+    @Test
+    public void loopsAcrossChunksAreInterruptible() throws InterruptedException {
+        // the loop header is an interior entry of a chunk and the back edge is in another one
+        var module =
+                module(
+                        "(module (func (export \"spin\") (local $z i32)\n"
+                                + pad(20)
+                                + "(loop $l\n"
+                                + pad(60)
+                                + "br $l)))");
+        assertTrue(hasChunkMethods(module));
+        var spin = compiled(module).export("spin");
+
+        var thrown = new AtomicReference<Throwable>();
+        var thread =
+                new Thread(() -> thrown.set(assertThrows(ChicoryException.class, spin::apply)));
+        thread.start();
+        Thread.sleep(200);
+        thread.interrupt();
+        TimeUnit.SECONDS.timedJoin(thread, 10);
+        assertTrue(!thread.isAlive(), "loop was not interrupted");
+        assertEquals("Thread interrupted", thrown.get().getMessage());
+    }
+}

@@ -75,6 +75,7 @@ import java.util.Map;
 import java.util.Set;
 import java.util.function.Consumer;
 import java.util.function.IntFunction;
+import java.util.function.LongFunction;
 import java.util.function.Supplier;
 import org.objectweb.asm.ClassTooLargeException;
 import org.objectweb.asm.ClassVisitor;
@@ -121,6 +122,9 @@ public final class Compiler {
     private final WasmAnalyzer analyzer;
     private final int functionImports;
     private final InterpreterFallback interpreterFallback;
+    // split functions whose split form was still too large for the JVM: retried unsplit
+    private final Set<Integer> unsplitFunctions = new HashSet<>();
+    private final Set<Integer> splitFunctions = new HashSet<>();
     private final List<FunctionType> functionTypes;
     private final Supplier<ClassCollector> classCollectorFactory;
     private ClassCollector collector;
@@ -318,8 +322,15 @@ public final class Compiler {
             } catch (MethodTooLargeException e) {
                 String methodName = e.getMethodName();
                 if (methodName.startsWith("func_")) {
+                    var funcId = funcIdOfMethod(methodName);
+                    if (splitFunctions.contains(funcId) && unsplitFunctions.add(funcId)) {
+                        // a chunk or the parent of a split function is too large:
+                        // retry compiling the function unsplit before interpreting it
+                        splitFunctions.remove(funcId);
+                        maxFunctionsPerClass = originalMaxFunctionsPerClass;
+                        continue;
+                    }
                     // Add the method to interpreted function list... and try again.
-                    var funcId = Integer.parseInt(methodName.substring("func_".length()));
 
                     String functionDescription = "WASM function index: " + funcId;
                     if (module.nameSection() != null) {
@@ -474,9 +485,14 @@ public final class Compiler {
                         List<FunctionSplitter.Chunk> chunks = List.of();
                         if (!interpretedFunctions.contains(funcId)) {
                             analysis = analyzer.analyze(funcId);
-                            chunks =
-                                    FunctionSplitter.plan(
-                                            funcId, type, body, analysis, moduleHasTailCalls);
+                            if (!unsplitFunctions.contains(funcId)) {
+                                chunks =
+                                        FunctionSplitter.plan(
+                                                funcId, type, body, analysis, moduleHasTailCalls);
+                            }
+                            if (!chunks.isEmpty()) {
+                                splitFunctions.add(funcId);
+                            }
                         }
                         var analysisCopy = analysis;
                         var chunksCopy = chunks;
@@ -647,11 +663,18 @@ public final class Compiler {
         return expectedType.equals(functionTypes.get(funcIdx));
     }
 
+    // func_N, or func_N$k for chunk k of a split function
+    private static int funcIdOfMethod(String methodName) {
+        String id = methodName.substring("func_".length());
+        int chunk = id.indexOf('$');
+        return Integer.parseInt(chunk < 0 ? id : id.substring(0, chunk));
+    }
+
     private static RuntimeException handleMethodTooLarge(
             MethodTooLargeException e, WasmModule module) {
         String name = e.getMethodName();
         if (name.startsWith("func_") && module.nameSection() != null) {
-            int funcId = Integer.parseInt(name.split("_", -1)[1]);
+            int funcId = funcIdOfMethod(name);
             String function = module.nameSection().nameOfFunction(funcId);
             if (function != null) {
                 name += " (" + function + ")";
@@ -1466,6 +1489,19 @@ public final class Compiler {
             asm.iconst(totalLocals + 1);
             asm.newarray(LONG_TYPE);
             asm.store(ctx.frameSlot(), OBJECT_TYPE);
+            // locals that only chunks touch live in the frame: give them their
+            // default value there (a new long[] is all zeros, but null refs are -1)
+            for (int i = type.params().size(); i < totalLocals; i++) {
+                var localType = localType(type, body, i);
+                Object value = defaultValue(localType);
+                if (value instanceof Number && ((Number) value).longValue() != 0) {
+                    asm.load(ctx.frameSlot(), OBJECT_TYPE);
+                    asm.iconst(i);
+                    asm.visitLdcInsn(value);
+                    emitJvmToLong(asm, localType);
+                    asm.astore(LONG_TYPE);
+                }
+            }
         }
         Label returnFromFrame = new Label();
         boolean needReturnFromFrame = false;
@@ -1541,68 +1577,66 @@ public final class Compiler {
     private static void emitInstruction(
             Context ctx,
             CompilerInstruction ins,
-            java.util.function.LongFunction<Label> labels,
+            LongFunction<Label> labels,
             Set<Long> visitedTargets,
             InstructionAdapter asm) {
-        {
-            switch (ins.opcode()) {
-                case LABEL:
-                    Label label = labels.apply(ins.operand(0));
-                    if (label != null) {
-                        asm.mark(label);
-                        visitedTargets.add(ins.operand(0));
-                    }
-                    break;
-                case GOTO:
-                    if (visitedTargets.contains(ins.operand(0))) {
-                        emitInvokeStatic(asm, CHECK_INTERRUPTION);
-                    }
+        switch (ins.opcode()) {
+            case LABEL:
+                Label label = labels.apply(ins.operand(0));
+                if (label != null) {
+                    asm.mark(label);
+                    visitedTargets.add(ins.operand(0));
+                }
+                break;
+            case GOTO:
+                if (visitedTargets.contains(ins.operand(0))) {
+                    emitInvokeStatic(asm, CHECK_INTERRUPTION);
+                }
+                asm.goTo(labels.apply(ins.operand(0)));
+                break;
+            case IFEQ:
+                if (visitedTargets.contains(ins.operand(0))) {
+                    throw new ChicoryException("Unexpected backward jump");
+                }
+                asm.ifeq(labels.apply(ins.operand(0)));
+                break;
+            case IFNE:
+                if (visitedTargets.contains(ins.operand(0))) {
+                    Label skip = new Label();
+                    asm.ifeq(skip);
+                    emitInvokeStatic(asm, CHECK_INTERRUPTION);
                     asm.goTo(labels.apply(ins.operand(0)));
-                    break;
-                case IFEQ:
-                    if (visitedTargets.contains(ins.operand(0))) {
-                        throw new ChicoryException("Unexpected backward jump");
-                    }
-                    asm.ifeq(labels.apply(ins.operand(0)));
-                    break;
-                case IFNE:
-                    if (visitedTargets.contains(ins.operand(0))) {
-                        Label skip = new Label();
-                        asm.ifeq(skip);
-                        emitInvokeStatic(asm, CHECK_INTERRUPTION);
-                        asm.goTo(labels.apply(ins.operand(0)));
-                        asm.mark(skip);
+                    asm.mark(skip);
 
-                    } else {
-                        asm.ifne(labels.apply(ins.operand(0)));
-                    }
-                    break;
-                case SWITCH:
-                    if (ins.operands().anyMatch(visitedTargets::contains)) {
-                        emitInvokeStatic(asm, CHECK_INTERRUPTION);
-                    }
-                    // table switch using the last entry of the table as the default
-                    Label[] table = new Label[ins.operandCount() - 1];
-                    for (int i = 0; i < table.length; i++) {
-                        table[i] = labels.apply(ins.operand(i));
-                    }
-                    Label defaultLabel = labels.apply(ins.operand(table.length));
-                    asm.tableswitch(0, table.length - 1, defaultLabel, table);
-                    break;
-                case TRY_CATCH_BLOCK:
-                    asm.visitTryCatchBlock(
-                            labels.apply(ins.operand(0)),
-                            labels.apply(ins.operand(1)),
-                            labels.apply(ins.operand(2)),
-                            getInternalName(WasmException.class));
-                    break;
-                default:
-                    var emitter = EMITTERS.get(ins.opcode());
-                    if (emitter == null) {
-                        throw new ChicoryException("Unhandled opcode: " + ins.opcode());
-                    }
-                    emitter.emit(ctx, ins, asm);
-            }
+                } else {
+                    asm.ifne(labels.apply(ins.operand(0)));
+                }
+                break;
+            case SWITCH:
+                if (ins.operands().anyMatch(visitedTargets::contains)) {
+                    emitInvokeStatic(asm, CHECK_INTERRUPTION);
+                }
+                // table switch using the last entry of the table as the default
+                Label[] table = new Label[ins.operandCount() - 1];
+                for (int i = 0; i < table.length; i++) {
+                    table[i] = labels.apply(ins.operand(i));
+                }
+                Label defaultLabel = labels.apply(ins.operand(table.length));
+                asm.tableswitch(0, table.length - 1, defaultLabel, table);
+                break;
+            case TRY_CATCH_BLOCK:
+                asm.visitTryCatchBlock(
+                        labels.apply(ins.operand(0)),
+                        labels.apply(ins.operand(1)),
+                        labels.apply(ins.operand(2)),
+                        getInternalName(WasmException.class));
+                break;
+            default:
+                var emitter = EMITTERS.get(ins.opcode());
+                if (emitter == null) {
+                    throw new ChicoryException("Unhandled opcode: " + ins.opcode());
+                }
+                emitter.emit(ctx, ins, asm);
         }
     }
 
@@ -1612,7 +1646,7 @@ public final class Compiler {
         return methodNameForFunc(funcId) + "$" + k;
     }
 
-    // int func_N$k(<params>..., Memory, Instance, long[] frame)
+    // int func_N$k(<params>..., Memory, Instance, long[] frame, int entry)
     private static MethodType chunkMethodType(FunctionType type) {
         return methodTypeFor(type)
                 .changeReturnType(int.class)
@@ -1685,6 +1719,9 @@ public final class Compiler {
         asm.iconst(0);
         asm.store(ctx.entrySlot(), INT_TYPE);
         asm.mark(callSite);
+        // the chunk's interior entry labels are now behind us: jumps to them are
+        // backward jumps that must check for interruption
+        visitedTargets.addAll(chunk.entries);
         for (int local : chunk.used) {
             if (!isParam(type, local) && parentLocals.contains(local)) {
                 emitLocalToFrame(ctx, local, asm);
@@ -1706,6 +1743,10 @@ public final class Compiler {
             if (parentLocals.contains(local)) {
                 emitLocalFromFrame(ctx, local, asm);
             }
+        }
+        // a backward exit may close a loop through the parent
+        if (chunk.exits.stream().anyMatch(visitedTargets::contains)) {
+            emitInvokeStatic(asm, CHECK_INTERRUPTION);
         }
         // exit code: -1 return, 0 fall through, i + 1 jump to exits[i]
         Label next = new Label();
@@ -1761,7 +1802,7 @@ public final class Compiler {
         for (long exit : chunk.exits) {
             stubs.put(exit, new Label());
         }
-        java.util.function.LongFunction<Label> labels =
+        LongFunction<Label> labels =
                 id -> {
                     Label l = internal.get(id);
                     return l != null ? l : stubs.get(id);

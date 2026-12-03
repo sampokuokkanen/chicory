@@ -6,6 +6,7 @@ import com.dylibso.chicory.wasm.types.FunctionBody;
 import com.dylibso.chicory.wasm.types.FunctionType;
 import com.dylibso.chicory.wasm.types.ValType;
 import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.HashMap;
 import java.util.LinkedHashMap;
 import java.util.List;
@@ -23,10 +24,22 @@ import java.util.TreeSet;
  */
 final class FunctionSplitter {
 
-    static final int BUDGET = Integer.getInteger("chicory.split.budget", 1500);
-    static final int THRESHOLD = Integer.getInteger("chicory.split.threshold", 2500);
-    static final int MIN_CHUNK = Integer.getInteger("chicory.split.min", 100);
-    static final boolean DEBUG = Boolean.getBoolean("chicory.split.debug");
+    // Read on every plan() so that tests can change them; to become Compiler.Builder options.
+    private static int threshold() {
+        return Integer.getInteger("chicory.split.threshold", 2500);
+    }
+
+    private static int budget() {
+        return Integer.getInteger("chicory.split.budget", 1500);
+    }
+
+    private static int minChunk() {
+        return Integer.getInteger("chicory.split.min", 100);
+    }
+
+    private static boolean debug() {
+        return Boolean.getBoolean("chicory.split.debug");
+    }
 
     static final class Chunk {
         final int start;
@@ -70,7 +83,7 @@ final class FunctionSplitter {
         var ins = analysis.instructions();
         int n = ins.size();
         int[] depthAt = analysis.depthAt();
-        if (n <= THRESHOLD || depthAt == null || moduleHasTailCalls) {
+        if (n <= threshold() || depthAt == null || moduleHasTailCalls) {
             return List.of();
         }
         if (type.returns().size() > 1 || hasTooManyParameters(type)) {
@@ -96,8 +109,8 @@ final class FunctionSplitter {
         // min/max jump source per label position
         int[] minSrc = new int[n];
         int[] maxSrc = new int[n];
-        java.util.Arrays.fill(minSrc, Integer.MAX_VALUE);
-        java.util.Arrays.fill(maxSrc, -1);
+        Arrays.fill(minSrc, Integer.MAX_VALUE);
+        Arrays.fill(maxSrc, -1);
         for (int i = 0; i < n; i++) {
             for (long t : ins.get(i).labelTargets()) {
                 Integer q = labelPos.get(t);
@@ -110,6 +123,7 @@ final class FunctionSplitter {
         }
         Map<Long, Integer> labelDepth = analysis.labelDepth();
 
+        int budget = budget();
         List<Chunk> chunks = new ArrayList<>();
         int s = 0;
         while (s < n) {
@@ -117,15 +131,15 @@ final class FunctionSplitter {
                 s++;
                 continue;
             }
-            int best = bestEnd(ins, s, n, depthAt, labelPos, labelDepth, minSrc, maxSrc);
-            if (best - s >= MIN_CHUNK) {
+            int best = bestEnd(ins, s, n, budget, depthAt, labelPos, labelDepth, minSrc, maxSrc);
+            if (best - s >= minChunk()) {
                 chunks.add(makeChunk(ins, s, best, labelPos, minSrc, maxSrc));
                 s = best;
             } else {
                 s++;
             }
         }
-        if (DEBUG) {
+        if (debug()) {
             int outlined = chunks.stream().mapToInt(c -> c.end - c.start).sum();
             int entries = chunks.stream().mapToInt(c -> c.entries.size()).sum();
             System.err.printf(
@@ -158,6 +172,7 @@ final class FunctionSplitter {
             List<CompilerInstruction> ins,
             int s,
             int n,
+            int budget,
             int[] depthAt,
             Map<Long, Integer> labelPos,
             Map<Long, Integer> labelDepth,
@@ -165,7 +180,7 @@ final class FunctionSplitter {
             int[] maxSrc) {
         // keep the final instruction (the implicit RETURN) in the parent, so that
         // the parent never falls off the end of its code after a chunk call
-        int limit = Math.min(n - 1, s + BUDGET);
+        int limit = Math.min(n - 1, s + budget);
         int lead = s;
         while (lead < n && ins.get(lead).opcode() == CompilerOpCode.LABEL) {
             lead++;
