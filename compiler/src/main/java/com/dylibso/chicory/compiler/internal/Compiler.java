@@ -56,6 +56,7 @@ import static org.objectweb.asm.Type.getMethodDescriptor;
 import static org.objectweb.asm.Type.getType;
 import static org.objectweb.asm.commons.InstructionAdapter.OBJECT_TYPE;
 
+import com.dylibso.chicory.compiler.FunctionSplitting;
 import com.dylibso.chicory.compiler.InterpreterFallback;
 import com.dylibso.chicory.runtime.Instance;
 import com.dylibso.chicory.runtime.Machine;
@@ -125,6 +126,7 @@ public final class Compiler {
     private final WasmAnalyzer analyzer;
     private final int functionImports;
     private final InterpreterFallback interpreterFallback;
+    private final FunctionSplitting functionSplitting;
     // split functions whose split form was still too large for the JVM: retried unsplit
     private final Set<Integer> unsplitFunctions = new HashSet<>();
     private final Set<Integer> splitFunctions = new HashSet<>();
@@ -145,8 +147,10 @@ public final class Compiler {
             String className,
             int maxFunctionsPerClass,
             InterpreterFallback interpreterFallback,
+            FunctionSplitting functionSplitting,
             Set<Integer> interpretedFunctions,
             Supplier<ClassCollector> classCollectorFactory) {
+        this.functionSplitting = functionSplitting;
         this.className = requireNonNull(className, "className");
         this.module = requireNonNull(module, "module");
         this.analyzer = new WasmAnalyzer(module);
@@ -200,6 +204,7 @@ public final class Compiler {
         private String className;
         private int maxFunctionsPerClass;
         private InterpreterFallback interpreterFallback;
+        private FunctionSplitting functionSplitting = FunctionSplitting.disabled();
         private Set<Integer> interpretedFunctions;
         private Supplier<ClassCollector> classCollectorFactory;
 
@@ -224,6 +229,12 @@ public final class Compiler {
 
         public Builder withInterpretedFunctions(Set<Integer> interpretedFunctions) {
             this.interpretedFunctions = interpretedFunctions;
+            return this;
+        }
+
+        /** Split huge functions into JIT-sized methods; disabled by default. */
+        public Builder withFunctionSplitting(FunctionSplitting functionSplitting) {
+            this.functionSplitting = requireNonNull(functionSplitting);
             return this;
         }
 
@@ -252,6 +263,7 @@ public final class Compiler {
                     className,
                     maxFunctionsPerClass,
                     interpreterFallback,
+                    functionSplitting,
                     interpretedFunctions,
                     classCollectorFactory);
         }
@@ -662,7 +674,9 @@ public final class Compiler {
         if (unsplitFunctions.contains(funcId)) {
             return new FunctionSplitter.SplitPlan(analysis, List.of());
         }
-        var plan = FunctionSplitter.plan(funcId, type, body, analysis, moduleHasTailCalls);
+        var plan =
+                FunctionSplitter.plan(
+                        functionSplitting, funcId, type, body, analysis, moduleHasTailCalls);
         if (plan.isSplit()) {
             splitFunctions.add(funcId);
         }

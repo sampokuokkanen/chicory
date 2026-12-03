@@ -2,6 +2,7 @@ package com.dylibso.chicory.experimental.compiler.cli;
 
 import com.dylibso.chicory.build.time.compiler.Config;
 import com.dylibso.chicory.build.time.compiler.Generator;
+import com.dylibso.chicory.compiler.FunctionSplitting;
 import com.dylibso.chicory.compiler.InterpreterFallback;
 import com.dylibso.chicory.wasm.Version;
 import java.io.IOException;
@@ -71,6 +72,12 @@ public class Cli implements Runnable {
                     "The indexes of functions that should be interpreted, separated by commas")
     Set<Integer> interpretedFunctions;
 
+    @CommandLine.Option(
+            order = 7,
+            names = "--split-huge-functions",
+            description = "Split huge functions into several methods that the JVM can JIT-compile")
+    boolean splitHugeFunctions;
+
     @Override
     public void run() {
         var config =
@@ -82,6 +89,10 @@ public class Cli implements Runnable {
                         .withTargetWasmFolder(targetWasmFolder)
                         .withInterpreterFallback(interpreterFallback)
                         .withInterpretedFunctions(interpretedFunctions)
+                        .withFunctionSplitting(
+                                splitHugeFunctions
+                                        ? FunctionSplitting.enabled()
+                                        : FunctionSplitting.disabled())
                         .build();
 
         var generator = new Generator(config);

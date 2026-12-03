@@ -2,6 +2,7 @@ package com.dylibso.chicory.build.time.maven;
 
 import com.dylibso.chicory.build.time.compiler.Config;
 import com.dylibso.chicory.build.time.compiler.Generator;
+import com.dylibso.chicory.compiler.FunctionSplitting;
 import com.dylibso.chicory.compiler.InterpreterFallback;
 import java.io.File;
 import java.io.IOException;
@@ -70,6 +71,13 @@ public class ChicoryCompilerGenMojo extends AbstractMojo {
     Set<Integer> interpretedFunctions;
 
     /**
+     * Split huge functions into several methods that the JVM can JIT-compile (it never compiles a
+     * method over 8000 bytes of bytecode by default)
+     */
+    @Parameter(required = false, defaultValue = "false")
+    boolean splitHugeFunctions;
+
+    /**
      * Fully qualified name of the user's class that will use the compiled module.
      * When set, the plugin generates _ModuleExports and _ModuleImports wrapper classes,
      * eliminating the need for @WasmModuleInterface annotation and the annotation processor.
@@ -96,6 +104,10 @@ public class ChicoryCompilerGenMojo extends AbstractMojo {
                         .withTargetWasmFolder(targetWasmFolder.toPath())
                         .withInterpreterFallback(interpreterFallback)
                         .withInterpretedFunctions(interpretedFunctions)
+                        .withFunctionSplitting(
+                                splitHugeFunctions
+                                        ? FunctionSplitting.enabled()
+                                        : FunctionSplitting.disabled())
                         .withModuleInterface(moduleInterface)
                         .build();
 

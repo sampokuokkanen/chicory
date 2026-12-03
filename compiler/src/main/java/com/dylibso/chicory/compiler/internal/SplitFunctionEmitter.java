@@ -108,24 +108,20 @@ final class SplitFunctionEmitter {
         Label returnFromFrame = new Label();
         Label[] callSites = new Label[chunks.size()];
 
-        int nextChunk = 0;
-        for (int pos = 0; pos < instructions.size(); pos++) {
-            if (nextChunk < chunks.size() && chunks.get(nextChunk).start == pos) {
-                var chunk = chunks.get(nextChunk);
-                callSites[nextChunk] = new Label();
-                emitChunkCall(
-                        nextChunk,
-                        labels,
-                        visitedTargets,
-                        functionLocals,
-                        callSites[nextChunk],
-                        returnFromFrame);
-                nextChunk++;
-                pos = chunk.end - 1;
-            } else {
+        // the instructions between chunks, and a call for each chunk
+        int pos = 0;
+        for (int k = 0; k < chunks.size(); k++) {
+            var chunk = chunks.get(k);
+            for (; pos < chunk.start; pos++) {
                 Compiler.emitInstruction(
                         ctx, instructions.get(pos), labels::get, visitedTargets, asm);
             }
+            callSites[k] = new Label();
+            emitChunkCall(k, labels, visitedTargets, functionLocals, callSites[k], returnFromFrame);
+            pos = chunk.end;
+        }
+        for (; pos < instructions.size(); pos++) {
+            Compiler.emitInstruction(ctx, instructions.get(pos), labels::get, visitedTargets, asm);
         }
 
         if (chunks.stream().anyMatch(chunk -> chunk.hasReturn)) {
@@ -159,12 +155,17 @@ final class SplitFunctionEmitter {
         for (int i = 0; i < paramCount(); i++) {
             locals.add(i);
         }
-        int nextChunk = 0;
-        for (int pos = 0; pos < instructions.size(); pos++) {
-            if (nextChunk < chunks.size() && chunks.get(nextChunk).start == pos) {
-                pos = chunks.get(nextChunk++).end - 1;
-                continue;
-            }
+        int pos = 0;
+        for (var chunk : chunks) {
+            addLocalsUsed(pos, chunk.start, locals);
+            pos = chunk.end;
+        }
+        addLocalsUsed(pos, instructions.size(), locals);
+        return locals;
+    }
+
+    private void addLocalsUsed(int start, int end, Set<Integer> locals) {
+        for (int pos = start; pos < end; pos++) {
             var ins = instructions.get(pos);
             switch (ins.opcode()) {
                 case LOCAL_GET:
@@ -176,7 +177,6 @@ final class SplitFunctionEmitter {
                     break;
             }
         }
-        return locals;
     }
 
     private void emitChunkCall(

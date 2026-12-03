@@ -112,6 +112,15 @@ public final class MachineFactoryCompiler {
             return this;
         }
 
+        /**
+         * Split huge functions into several JIT-sized JVM methods; disabled by default. See
+         * {@link FunctionSplitting}.
+         */
+        public Builder withFunctionSplitting(FunctionSplitting functionSplitting) {
+            compilerBuilder.withFunctionSplitting(functionSplitting);
+            return this;
+        }
+
         public Builder withCache(Cache cache) {
             this.cache = cache;
             return this;

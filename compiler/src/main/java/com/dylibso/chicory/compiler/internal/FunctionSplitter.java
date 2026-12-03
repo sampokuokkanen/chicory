@@ -2,6 +2,7 @@ package com.dylibso.chicory.compiler.internal;
 
 import static com.dylibso.chicory.compiler.internal.CompilerUtil.hasTooManyParameters;
 
+import com.dylibso.chicory.compiler.FunctionSplitting;
 import com.dylibso.chicory.wasm.types.FunctionBody;
 import com.dylibso.chicory.wasm.types.FunctionType;
 import com.dylibso.chicory.wasm.types.ValType;
@@ -11,6 +12,7 @@ import java.util.HashMap;
 import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
 import java.util.TreeSet;
 
 /**
@@ -31,19 +33,7 @@ import java.util.TreeSet;
  */
 final class FunctionSplitter {
 
-    // Read on every plan() so that tests can change them; to become Compiler.Builder options.
-    private static int threshold() {
-        return Integer.getInteger("chicory.split.threshold", 2500);
-    }
-
-    private static int budget() {
-        return Integer.getInteger("chicory.split.budget", 1500);
-    }
-
-    private static int minChunk() {
-        return Integer.getInteger("chicory.split.min", 100);
-    }
-
+    // diagnostics: print how functions are split
     private static boolean debug() {
         return Boolean.getBoolean("chicory.split.debug");
     }
@@ -73,9 +63,10 @@ final class FunctionSplitter {
         final List<Long> entries;
         // labels outside the chunk that it jumps to
         final List<Long> exits;
-        // wasm locals the chunk reads or writes, and those it writes
-        final TreeSet<Integer> usedLocals;
-        final TreeSet<Integer> writtenLocals;
+        // wasm locals the chunk reads or writes, and those it writes (sorted, so that the
+        // generated code doesn't depend on hash order)
+        final Set<Integer> usedLocals;
+        final Set<Integer> writtenLocals;
         final boolean hasReturn;
 
         Chunk(
@@ -84,8 +75,8 @@ final class FunctionSplitter {
                 int firstNonLabel,
                 List<Long> entries,
                 List<Long> exits,
-                TreeSet<Integer> usedLocals,
-                TreeSet<Integer> writtenLocals,
+                Set<Integer> usedLocals,
+                Set<Integer> writtenLocals,
                 boolean hasReturn) {
             this.start = start;
             this.end = end;
@@ -101,14 +92,15 @@ final class FunctionSplitter {
     private FunctionSplitter() {}
 
     static SplitPlan plan(
+            FunctionSplitting options,
             int funcId,
             FunctionType type,
             FunctionBody body,
             WasmAnalyzer.AnalysisResult analysis,
             boolean moduleHasTailCalls) {
         List<Chunk> chunks = List.of();
-        if (canSplit(type, body, analysis, moduleHasTailCalls)) {
-            chunks = new Planner(analysis, budget(), minChunk()).chunks();
+        if (canSplit(options, type, body, analysis, moduleHasTailCalls)) {
+            chunks = new Planner(analysis, options.budget(), options.minChunk()).chunks();
         }
         if (debug() && !chunks.isEmpty()) {
             int size = analysis.instructions().size();
@@ -123,11 +115,13 @@ final class FunctionSplitter {
     }
 
     private static boolean canSplit(
+            FunctionSplitting options,
             FunctionType type,
             FunctionBody body,
             WasmAnalyzer.AnalysisResult analysis,
             boolean moduleHasTailCalls) {
-        if (analysis.instructions().size() <= threshold()
+        if (!options.isEnabled()
+                || analysis.instructions().size() <= options.threshold()
                 || analysis.depthAt() == null
                 || moduleHasTailCalls) {
             return false;
