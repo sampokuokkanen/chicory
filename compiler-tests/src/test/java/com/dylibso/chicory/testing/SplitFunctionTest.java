@@ -3,16 +3,19 @@ package com.dylibso.chicory.testing;
 import static org.junit.jupiter.api.Assertions.assertArrayEquals;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
-import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
+import com.dylibso.chicory.compiler.InterpreterFallback;
 import com.dylibso.chicory.compiler.MachineFactoryCompiler;
 import com.dylibso.chicory.compiler.internal.Compiler;
+import com.dylibso.chicory.compiler.internal.CompilerResult;
 import com.dylibso.chicory.runtime.Instance;
 import com.dylibso.chicory.wabt.Wat2Wasm;
 import com.dylibso.chicory.wasm.ChicoryException;
 import com.dylibso.chicory.wasm.Parser;
 import com.dylibso.chicory.wasm.WasmModule;
+import java.util.HashMap;
+import java.util.Map;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicReference;
 import org.junit.jupiter.api.AfterEach;
@@ -20,24 +23,40 @@ import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.objectweb.asm.ClassReader;
 import org.objectweb.asm.ClassVisitor;
+import org.objectweb.asm.Label;
 import org.objectweb.asm.MethodVisitor;
 import org.objectweb.asm.Opcodes;
+import org.objectweb.asm.Type;
 
 /** Forces tiny split limits so that small functions are split into chunk methods. */
 public class SplitFunctionTest {
 
+    private static final String[] PROPERTIES = {
+        "chicory.split.threshold", "chicory.split.budget", "chicory.split.min"
+    };
+    private final Map<String, String> saved = new HashMap<>();
+
     @BeforeEach
     public void forceSplitting() {
+        for (String name : PROPERTIES) {
+            saved.put(name, System.getProperty(name));
+        }
         System.setProperty("chicory.split.threshold", "10");
         System.setProperty("chicory.split.budget", "20");
         System.setProperty("chicory.split.min", "2");
     }
 
     @AfterEach
-    public void resetSplitting() {
-        System.clearProperty("chicory.split.threshold");
-        System.clearProperty("chicory.split.budget");
-        System.clearProperty("chicory.split.min");
+    public void restoreSplitting() {
+        // restore rather than clear, so a run with -Dchicory.split.* keeps its settings
+        for (String name : PROPERTIES) {
+            String value = saved.get(name);
+            if (value == null) {
+                System.clearProperty(name);
+            } else {
+                System.setProperty(name, value);
+            }
+        }
     }
 
     private static String pad(int n) {
@@ -114,9 +133,24 @@ public class SplitFunctionTest {
         return Instance.builder(module).build();
     }
 
-    private static boolean hasChunkMethods(WasmModule module) {
-        var found = new boolean[1];
-        for (byte[] bytes : Compiler.builder(module).build().compile().classBytes().values()) {
+    /** Chunk methods of one split function. */
+    private static final class Chunks {
+        int count;
+        // chunks entered through the entry dispatch (labels jumped to from outside)
+        int withEntries;
+    }
+
+    private static CompilerResult compile(WasmModule module) {
+        return Compiler.builder(module)
+                .withInterpreterFallback(InterpreterFallback.FAIL)
+                .build()
+                .compile();
+    }
+
+    /** Chunk methods func_N$k by function index N. */
+    private static Map<Integer, Chunks> chunks(CompilerResult result) {
+        Map<Integer, Chunks> chunks = new HashMap<>();
+        for (byte[] bytes : result.classBytes().values()) {
             new ClassReader(bytes)
                     .accept(
                             new ClassVisitor(Opcodes.ASM9) {
@@ -127,21 +161,65 @@ public class SplitFunctionTest {
                                         String descriptor,
                                         String signature,
                                         String[] exceptions) {
-                                    if (name.startsWith("func_") && name.contains("$")) {
-                                        found[0] = true;
+                                    int dollar = name.indexOf('$');
+                                    if (!name.startsWith("func_") || dollar < 0) {
+                                        return null;
                                     }
-                                    return null;
+                                    int funcId = Integer.parseInt(name.substring(5, dollar));
+                                    var info = chunks.computeIfAbsent(funcId, k -> new Chunks());
+                                    info.count++;
+                                    // the last parameter is the int entry index
+                                    int entrySlot = -1;
+                                    for (Type t : Type.getArgumentTypes(descriptor)) {
+                                        entrySlot += t.getSize();
+                                    }
+                                    int entry = entrySlot;
+                                    return new MethodVisitor(Opcodes.ASM9) {
+                                        boolean loadedEntry;
+                                        boolean dispatches;
+
+                                        @Override
+                                        public void visitVarInsn(int opcode, int var) {
+                                            loadedEntry = opcode == Opcodes.ILOAD && var == entry;
+                                        }
+
+                                        @Override
+                                        public void visitInsn(int opcode) {
+                                            loadedEntry = false;
+                                        }
+
+                                        @Override
+                                        public void visitTableSwitchInsn(
+                                                int min, int max, Label dflt, Label... labels) {
+                                            dispatches |= loadedEntry;
+                                            loadedEntry = false;
+                                        }
+
+                                        @Override
+                                        public void visitEnd() {
+                                            if (dispatches) {
+                                                info.withEntries++;
+                                            }
+                                        }
+                                    };
                                 }
                             },
-                            ClassReader.SKIP_CODE);
+                            0);
         }
-        return found[0];
+        return chunks;
     }
 
     @Test
     public void splitFunctionsMatchTheInterpreter() {
         var module = module(MODULE);
-        assertTrue(hasChunkMethods(module));
+        var result = compile(module);
+        assertTrue(result.interpretedFunctions().isEmpty());
+        var chunks = chunks(result);
+        // mix, bits, flow and vret (functions 1 to 4) are split; flow is entered mid-chunk
+        for (int funcId = 1; funcId <= 4; funcId++) {
+            assertTrue(chunks.containsKey(funcId), "func_" + funcId + " is not split");
+        }
+        assertTrue(chunks.get(3).withEntries > 0, "flow has no chunk with interior entries");
         var compiled = compiled(module);
         var interpreted = interpreted(module);
 
@@ -186,8 +264,11 @@ public class SplitFunctionTest {
         }
         sb.append("local.get $x))");
         var module = module(sb.toString());
-        // the single huge chunk exceeds the JVM method limit: compiled unsplit instead
-        assertFalse(hasChunkMethods(module));
+        // the single huge chunk exceeds the JVM method limit: compiled unsplit instead,
+        // not interpreted (the FAIL fallback would throw)
+        var result = compile(module);
+        assertTrue(result.interpretedFunctions().isEmpty());
+        assertTrue(chunks(result).isEmpty());
         assertEquals(1234567890123L + 15999, compiled(module).export("f").apply()[0]);
     }
 
@@ -197,21 +278,30 @@ public class SplitFunctionTest {
         var module =
                 module(
                         "(module (func (export \"spin\") (local $z i32)\n"
-                                + pad(20)
+                                + pad(25)
                                 + "(loop $l\n"
                                 + pad(60)
                                 + "br $l)))");
-        assertTrue(hasChunkMethods(module));
+        assertTrue(chunks(compile(module)).get(0).withEntries > 0, "no interior loop entry");
         var spin = compiled(module).export("spin");
 
         var thrown = new AtomicReference<Throwable>();
         var thread =
-                new Thread(() -> thrown.set(assertThrows(ChicoryException.class, spin::apply)));
+                new Thread(
+                        () -> {
+                            try {
+                                spin.apply();
+                            } catch (Throwable t) {
+                                thrown.set(t);
+                            }
+                        });
+        thread.setDaemon(true);
         thread.start();
         Thread.sleep(200);
         thread.interrupt();
         TimeUnit.SECONDS.timedJoin(thread, 10);
-        assertTrue(!thread.isAlive(), "loop was not interrupted");
+        assertFalse(thread.isAlive(), "loop was not interrupted");
+        assertTrue(thrown.get() instanceof ChicoryException, "unexpected: " + thrown.get());
         assertEquals("Thread interrupted", thrown.get().getMessage());
     }
 }

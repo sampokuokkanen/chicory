@@ -89,6 +89,12 @@ final class FunctionSplitter {
         if (type.returns().size() > 1 || hasTooManyParameters(type)) {
             return List.of();
         }
+        // chunk methods add long[] frame and int entry to the parameters
+        // (Memory and Instance are already there): stay within the JVM's 255 slots
+        int paramSlots = type.params().stream().mapToInt(CompilerUtil::slotCount).sum();
+        if (paramSlots + 4 > 255) {
+            return List.of();
+        }
         for (var t : type.params()) {
             if (!fitsLong(t)) {
                 return List.of();

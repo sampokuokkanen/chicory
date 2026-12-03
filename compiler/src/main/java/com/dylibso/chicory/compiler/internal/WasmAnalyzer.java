@@ -25,6 +25,7 @@ import com.dylibso.chicory.wasm.types.Table;
 import com.dylibso.chicory.wasm.types.TableImport;
 import com.dylibso.chicory.wasm.types.ValType;
 import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.HashMap;
 import java.util.HashSet;
 import java.util.List;
@@ -785,7 +786,7 @@ final class WasmAnalyzer {
         int[] depths = null;
         if (tryCatchBlockInstructions.isEmpty()) {
             depths = new int[result.size() + 1];
-            java.util.Arrays.fill(depths, -1);
+            Arrays.fill(depths, -1);
             for (var e : depthAt.entrySet()) {
                 depths[e.getKey()] = e.getValue();
             }
